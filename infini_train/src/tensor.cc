@@ -725,6 +725,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
         std::const_pointer_cast<Tensor>(shared_from_this())->grad_accumulator();
   }
 
+  root->PrepareBackward();
   root->BackwardPartial(std::move(gradient), grad_fn_ ? output_idx_ : 0);
 }
 

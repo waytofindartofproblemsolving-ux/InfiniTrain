@@ -1,5 +1,6 @@
 #include "infini_train/include/autograd/function.h"
 
+#include <algorithm>
 #include <ostream>
 
 #include "glog/logging.h"
@@ -9,6 +10,7 @@
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -45,6 +47,12 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
+    if (entry.counter) {
+      CHECK(
+          (!entry.tensor || entry.counter == entry.tensor->VersionCounter()) &&
+          entry.version == entry.counter->load(std::memory_order_relaxed))
+          << "Tensor saved for backward was modified in-place";
+    }
     if (entry.tensor) {
       saved_tensors.push_back(entry.tensor);
     } else if (entry.unpack) {
@@ -109,6 +117,8 @@ void FunctionCtx::SaveVariables(
       }
     }
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
+    entry.version = tensor_to_save->Version();
+    entry.counter = tensor_to_save->VersionCounter();
     if (tls_saved_tensor_hooks.empty()) {
       entry.tensor = std::move(tensor_to_save);
     } else {
@@ -249,15 +259,9 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     has_differentiable_output |= differentiable_outputs[output_idx];
   }
 
-  // Metadata-only recomputation must not change graph dependency counters.
+  // Only the recorded graph contributes edges to PrepareBackward().
   if (grad_enabled) {
-    grad_outputs_reached_ = 0;
     grad_outputs_.resize(output_tensors.size(), nullptr);
-    for (bool differentiable : differentiable_outputs) {
-      if (!differentiable) {
-        ++grad_outputs_reached_;
-      }
-    }
 
     if (!has_differentiable_output) {
       next_functions_.clear();
@@ -271,13 +275,9 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
           next_functions_.emplace_back(input_tensor->grad_accumulator(),
                                        input_tensor->output_idx());
-          input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
         } else {
           next_functions_.emplace_back(input_tensor->grad_fn(),
                                        input_tensor->output_idx());
-          if (input_tensor->grad_fn()) {
-            input_tensor->grad_fn()->IncreaseDependenciesNumber();
-          }
         }
       }
     }
@@ -302,11 +302,28 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+// Only count incoming edges reachable from this backward root. In
+// particular a discarded Split output must never block gradient propagation.
+void Function::PrepareBackward() {
+  std::vector<Function *> pending{this};
+  dependencies_number_ = 1;
+  while (!pending.empty()) {
+    auto *fn = pending.back();
+    pending.pop_back();
+    // Only leaf accumulators can be reused after their buffers are cleared.
+    // Check the whole graph before propagating any gradients to leaves.
+    CHECK(!fn->grad_outputs_.empty() || dynamic_cast<AccumulateGrad *>(fn))
+        << "Cannot run backward through a released graph (" << fn->type()
+        << ")";
+    for (const auto &[next, index] : fn->next_functions_) {
+      if (next && next->dependencies_number_++ == 0)
+        pending.push_back(next.get());
+    }
+  }
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
-  auto device = grad_output->GetDevice();
-  core::DeviceGuard guard(device);
-
   // NOTE(dcj): The accumulate autograd function has no grad_outputs.
   // Temporarily resize the vector to hold one nullptr as a buffer.
   if (grad_outputs_.empty()) {
@@ -314,47 +331,47 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   }
   if (!grad_outputs_.at(grad_output_idx)) {
     grad_outputs_[grad_output_idx] = std::move(grad_output);
-    ++grad_outputs_reached_;
-  } else {
+  } else if (grad_output) {
+    const auto device = grad_output->GetDevice();
+    core::DeviceGuard guard(device);
+    auto &target = grad_outputs_.at(grad_output_idx);
+    if (target->Dtype() != grad_output->Dtype()) {
+      const auto dtype =
+          PromoteDataTypes(target->Dtype(), grad_output->Dtype());
+      if (target->Dtype() != dtype)
+        target = std::make_shared<Tensor>(target->To(dtype));
+      if (grad_output->Dtype() != dtype)
+        grad_output = std::make_shared<Tensor>(grad_output->To(dtype));
+    }
+    // A transpose backward may have forwarded a caller-owned or broadcast
+    // gradient. Accumulation must not overwrite that tensor or another edge.
+    if (!CanReuseGradient(target)) {
+      auto owned =
+          std::make_shared<Tensor>(target->Dims(), target->Dtype(), device);
+      owned->CopyFrom(target);
+      target = std::move(owned);
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
-      (dependencies_reached_ == dependencies_number_ ||
-       dependencies_number_ == 0)) {
-    // Call backward pre-hooks
-    for (const auto &hook : backward_pre_hooks_) {
-      if (hook) {
-        hook(this, grad_outputs_);
-      }
-    }
-
-    std::vector<std::shared_ptr<Tensor>> grad_inputs;
-    {
-      autograd::NoGradGuard no_grad;
-      // no_grad in autograd.Function.Backward()
-      grad_inputs = Backward(grad_outputs_);
-    }
-
-    // Call backward post-hooks
-    for (const auto &hook : backward_post_hooks_) {
-      if (hook) {
-        hook(this, grad_inputs, grad_outputs_);
-      }
-    }
+  if (dependencies_reached_ == dependencies_number_ ||
+      dependencies_number_ == 0) {
+    dependencies_number_ = 0;
+    auto grad_inputs = RunBackward();
 
     ctx_.ReleaseVariables();
     grad_outputs_.clear();
-    grad_outputs_reached_ = 0;
     dependencies_reached_ = 0;
 
     CHECK_EQ(grad_inputs.size(), next_functions_.size());
     auto propagate_grad_input = [&](size_t idx) {
       auto grad_input = std::move(grad_inputs[idx]);
       auto &[next_function, output_idx] = next_functions_[idx];
-      if (grad_input && next_function) {
+      // Every edge counted by PrepareBackward must arrive, even when an
+      // operation (e.g. a checkpoint with an unused input) returns no gradient.
+      if (next_function) {
         next_function->BackwardPartial(std::move(grad_input), output_idx);
       }
       grad_inputs[idx].reset();
@@ -385,7 +402,39 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   }
 }
 
-void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }
+std::vector<std::shared_ptr<Tensor>> Function::RunBackward() {
+  const auto first =
+      std::find_if(grad_outputs_.begin(), grad_outputs_.end(),
+                   [](const auto &grad) { return grad != nullptr; });
+  if (first == grad_outputs_.end()) {
+    // An unused branch has no gradient to compute or expose to hooks. The
+    // leaf accumulator must still release its reference from the tensor.
+    if (dynamic_cast<AccumulateGrad *>(this)) {
+      return Backward(grad_outputs_);
+    }
+    return std::vector<std::shared_ptr<Tensor>>(next_functions_.size());
+  }
+
+  core::DeviceGuard guard((*first)->GetDevice());
+  for (const auto &hook : backward_pre_hooks_) {
+    if (hook) {
+      hook(this, grad_outputs_);
+    }
+  }
+
+  std::vector<std::shared_ptr<Tensor>> grad_inputs;
+  {
+    autograd::NoGradGuard no_grad;
+    grad_inputs = Backward(grad_outputs_);
+  }
+
+  for (const auto &hook : backward_post_hooks_) {
+    if (hook) {
+      hook(this, grad_inputs, grad_outputs_);
+    }
+  }
+  return grad_inputs;
+}
 
 std::shared_ptr<infini_train::HookHandle> Function::RegisterForwardPreHook(
     FunctionPreHook hook) {

@@ -1,19 +1,21 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
-#include <string>
-#include <unordered_map>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/core/runtime/device_guard.h"
-#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+bool CanReuseGradient(const std::shared_ptr<Tensor> &gradient) {
+  return gradient.use_count() == 1 && gradient->HasUniqueStorage() &&
+         gradient->IsContiguous();
+}
+
 AccumulateGrad::AccumulateGrad(std::shared_ptr<Tensor> tensor,
                                float learning_rate)
     : tensor_(tensor), learning_rate_(learning_rate) {}
@@ -27,23 +29,17 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  auto grad_output = grad_outputs[0];
+  const auto &incoming = grad_outputs[0];
 
   auto device = tensor_->GetDevice();
   core::DeviceGuard guard(device);
 
-  if (grad_output) {
-    if (grad_output->Dtype() != tensor_->Dtype()) {
-      LOG(WARNING) << "AccumulateGrad: grad dtype ("
-                   << kDataTypeToDesc.at(grad_output->Dtype())
-                   << ") does not match parameter dtype ("
-                   << kDataTypeToDesc.at(tensor_->Dtype())
-                   << "). This indicates a dtype mismatch in the autograd "
-                      "graph (e.g. autocast "
-                      "running before autograd). The grad is not cast and will "
-                      "be used as-is.";
-    }
-
+  if (incoming) {
+    // Avoid a local shared_ptr copy when no dtype conversion is needed.
+    std::shared_ptr<Tensor> cast;
+    if (incoming->Dtype() != tensor_->Dtype())
+      cast = std::make_shared<Tensor>(incoming->To(tensor_->Dtype()));
+    const auto &grad_output = cast ? cast : incoming;
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
@@ -69,17 +65,21 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
-      auto owned = std::make_shared<Tensor>(grad_output->Dims(),
-                                            grad_output->Dtype(), device);
-      owned->CopyFrom(grad_output);
-      tensor_->set_grad(owned);
+      if (CanReuseGradient(grad_output)) {
+        tensor_->set_grad(grad_output->Detach());
+      } else {
+        auto grad_copy = std::make_shared<Tensor>(grad_output->Dims(),
+                                                  grad_output->Dtype(), device);
+        grad_copy->CopyFrom(grad_output);
+        tensor_->set_grad(grad_copy);
+      }
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();
     if (post_hook != nullptr) {
       (*post_hook)(tensor_->grad());
     }
-    tensor_->ResetAccumulator();
   }
+  tensor_->ResetAccumulator();
   return {};
 }
 }  // namespace infini_train::autograd

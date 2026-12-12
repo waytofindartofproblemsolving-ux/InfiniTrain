@@ -14,6 +14,7 @@ enum class ReduceOpType : int8_t;
 
 namespace infini_train {
 
+enum class DataType : int8_t;
 class Tensor;
 
 namespace nn::parallel {
@@ -72,6 +73,14 @@ class AlltoAll : public autograd::Function {
   const nn::parallel::ProcessGroup *pg_ = nullptr;
 };
 
+// Retain metadata only. Unused outputs still participate in collective
+// backward with a zero contribution on their original device.
+struct OutputMetadata {
+  std::vector<int64_t> dims;
+  DataType dtype;
+  Device device;
+};
+
 class Scatter : public autograd::Function {
  public:
   static constexpr char kType[] = "ScatterFunction";
@@ -91,6 +100,7 @@ class Scatter : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  std::vector<OutputMetadata> outputs_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   std::vector<Device> target_gpus_;
   Device input_device_;
@@ -141,6 +151,7 @@ class Broadcast : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  std::vector<OutputMetadata> outputs_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   std::vector<Device> target_gpus_;
   int64_t num_inputs_ = 0;
@@ -166,6 +177,7 @@ class ReduceAddCoalesced : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  std::vector<OutputMetadata> outputs_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   Device destination_;
   std::vector<Device> target_gpus_;

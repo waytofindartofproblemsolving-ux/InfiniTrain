@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -60,6 +62,8 @@ class FunctionCtx {
  private:
   struct SavedTensorEntry {
     std::shared_ptr<Tensor> tensor;
+    std::shared_ptr<const std::atomic<uint64_t>> counter;
+    uint64_t version = 0;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
   };
@@ -111,7 +115,7 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
-  void IncreaseDependenciesNumber();
+  void PrepareBackward();
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -128,10 +132,11 @@ class Function : public std::enable_shared_from_this<Function> {
   FunctionCtx ctx_;
 
  private:
+  std::vector<std::shared_ptr<Tensor>> RunBackward();
+
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
-  int grad_outputs_reached_ = 0;
   std::vector<std::shared_ptr<Tensor>> grad_outputs_;
   const std::string type_ = kUndefinedType;
   std::vector<FunctionPreHook> forward_pre_hooks_;

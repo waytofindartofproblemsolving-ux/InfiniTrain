@@ -1,5 +1,8 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <algorithm>
+#include <utility>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
@@ -70,8 +73,10 @@ std::vector<std::shared_ptr<Tensor>> Mask::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  auto mask = std::move(mask_);
+  ctx_.SaveForBackward({mask});
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaskForward"}, input, mask_, value_)};
+      {device, "MaskForward"}, input, mask, value_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Backward(
@@ -80,7 +85,7 @@ std::vector<std::shared_ptr<Tensor>> Mask::Backward(
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaskBackward"}, grad_output, mask_)};
+      {device, "MaskBackward"}, grad_output, ctx_.GetSavedTensors().at(0))};
 }
 
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Forward(
@@ -128,10 +133,22 @@ void Split::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
+  auto grads = grad_outputs;
+  const auto &first = *std::find_if(grads.begin(), grads.end(),
+                                    [](const auto &g) { return g != nullptr; });
+  const auto device = first->GetDevice();
+  int64_t remaining = input_dims_[dim_];
+  for (auto &g : grads) {
+    if (!g) {
+      auto shape = input_dims_;
+      shape[dim_] = std::min<int64_t>(remaining, split_size_);
+      g = std::make_shared<Tensor>(shape, first->Dtype(), device);
+      g->Fill(0.0f);
+    }
+    remaining -= split_size_;
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_, grads)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(

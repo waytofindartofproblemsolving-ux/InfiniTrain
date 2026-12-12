@@ -12,6 +12,27 @@
 
 namespace infini_train::autograd::comm {
 
+namespace {
+using Tensors = std::vector<std::shared_ptr<Tensor>>;
+std::vector<OutputMetadata> Describe(const Tensors &outputs) {
+  std::vector<OutputMetadata> metadata;
+  for (const auto &output : outputs)
+    metadata.push_back({output->Dims(), output->Dtype(), output->GetDevice()});
+  return metadata;
+}
+
+Tensors WithZeros(Tensors grads, const std::vector<OutputMetadata> &outputs) {
+  CHECK_EQ(grads.size(), outputs.size());
+  for (size_t i = 0; i < grads.size(); ++i) {
+    if (grads[i]) continue;
+    const auto &[dims, dtype, device] = outputs[i];
+    grads[i] = std::make_shared<Tensor>(dims, dtype, device);
+    grads[i]->Fill(0.0f);
+  }
+  return grads;
+}
+}  // namespace
+
 AllGather::AllGather(const nn::parallel::ProcessGroup *pg)
     : autograd::Function(kType), pg_(pg) {
   CHECK_NOTNULL(pg_);
@@ -107,12 +128,14 @@ std::vector<std::shared_ptr<Tensor>> Scatter::Forward(
 void Scatter::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  outputs_ = Describe(output_tensors);
   input_device_ = input_tensors[0]->GetDevice();
 }
 
 std::vector<std::shared_ptr<Tensor>> Scatter::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<Gather>(input_device_, dim_)->Apply(grad_outputs);
+  return std::make_shared<Gather>(input_device_, dim_, pg_)
+      ->Apply(WithZeros(grad_outputs, outputs_));
 }
 
 Gather::Gather(Device target_device, int64_t dim,
@@ -192,13 +215,14 @@ std::vector<std::shared_ptr<Tensor>> Broadcast::Forward(
 void Broadcast::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  outputs_ = Describe(output_tensors);
   num_inputs_ = input_tensors.size();
 }
 
 std::vector<std::shared_ptr<Tensor>> Broadcast::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<ReduceAddCoalesced>(input_device_, num_inputs_)
-      ->Apply(grad_outputs);
+  return std::make_shared<ReduceAddCoalesced>(input_device_, num_inputs_, pg_)
+      ->Apply(WithZeros(grad_outputs, outputs_));
 }
 
 ReduceAddCoalesced::ReduceAddCoalesced(
@@ -230,6 +254,7 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced::Forward(
 void ReduceAddCoalesced::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  outputs_ = Describe(output_tensors);
   for (const auto &tensor : input_tensors) {
     target_gpus_.push_back(tensor->GetDevice());
   }
@@ -237,6 +262,7 @@ void ReduceAddCoalesced::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<Broadcast>(target_gpus_)->Apply(grad_outputs);
+  return std::make_shared<Broadcast>(target_gpus_, pg_)
+      ->Apply(WithZeros(grad_outputs, outputs_));
 }
 }  // namespace infini_train::autograd::comm

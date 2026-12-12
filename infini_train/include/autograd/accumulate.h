@@ -10,6 +10,9 @@ class Tensor;
 }
 
 namespace infini_train::autograd {
+// Only the sole owner of both the tensor and a dense buffer may consume it.
+bool CanReuseGradient(const std::shared_ptr<Tensor> &gradient);
+
 class AccumulateGrad final : public Function {
  public:
   AccumulateGrad(std::shared_ptr<Tensor> tensor, float learning_rate = 1.0f);
