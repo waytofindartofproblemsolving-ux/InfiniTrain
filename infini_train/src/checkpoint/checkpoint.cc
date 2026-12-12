@@ -384,7 +384,7 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
       ofs.write(reinterpret_cast<const char *>(&dim), sizeof(dim));
     }
 
-    Tensor cpu_tensor = tensor->To(Device());
+    Tensor cpu_tensor = tensor->Detach()->Contiguous()->To(Device());
     uint64_t bytes = static_cast<uint64_t>(cpu_tensor.SizeInBytes());
     ofs.write(reinterpret_cast<const char *>(&bytes), sizeof(bytes));
     const auto data_offset = ofs.tellp();

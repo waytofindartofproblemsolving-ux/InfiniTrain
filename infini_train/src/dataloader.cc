@@ -4,9 +4,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <cstring>
-#include <functional>
-#include <numeric>
 #include <ostream>
 #include <utility>
 #include <vector>
@@ -28,25 +25,18 @@ std::shared_ptr<Tensor> Stack(
     const std::vector<std::shared_ptr<Tensor>> &tensors) {
   CHECK(!tensors.empty())
       << "Cannot stack an empty batch. Check DataLoader iterator end handling.";
-  const int batch_size = tensors.size();
-  const auto &dims = tensors[0]->Dims();
-  const int stacked_dim =
-      std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
+  const int64_t batch_size = tensors.size();
+  const int64_t width = tensors.front()->NumElements();
   auto stacked_tensor = std::make_shared<Tensor>(
-      std::vector<int64_t>{batch_size, stacked_dim}, tensors[0]->Dtype());
-  for (const auto &tensor : tensors) {
-    CHECK_EQ(static_cast<int>(tensors[0]->Dtype()),
-             static_cast<int>(tensor->Dtype()));
-    const auto &dims = tensor->Dims();
-    CHECK_EQ(stacked_dim, std::accumulate(dims.begin(), dims.end(), 1,
-                                          std::multiplies<int64_t>()));
-  }
-
+      std::vector<int64_t>{batch_size, width}, tensors.front()->Dtype());
   size_t offset = 0;
   for (const auto &tensor : tensors) {
-    memcpy(reinterpret_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
-           tensor->DataPtr(), tensor->SizeInBytes());
-    offset += tensor->SizeInBytes();
+    CHECK_EQ(tensor->NumElements(), width);
+    CHECK(tensor->Dtype() == stacked_tensor->Dtype());
+    // Keep the flattened batch contract and copy each sample in logical order.
+    Tensor row(*stacked_tensor, offset, tensor->Dims());
+    row.CopyFrom(tensor);
+    offset += row.SizeInBytes();
   }
   return stacked_tensor;
 }

@@ -888,9 +888,11 @@ void SaveLoRAWeights(const std::shared_ptr<Module> &model,
       file.write(reinterpret_cast<const char *>(&d), sizeof(d));
     }
 
-    // Write tensor data (copy to CPU first if needed)
+    // Version 1 stores FP32 data with no dtype field.
+    CHECK(tensor->Dtype() == DataType::kFLOAT32)
+        << "LoRA v1 requires FP32 weights";
     int64_t num_elements = tensor->NumElements();
-    Tensor cpu_tensor = tensor->To(Device(Device::DeviceType::kCPU, 0));
+    Tensor cpu_tensor = tensor->Detach()->Contiguous()->To(Device());
     file.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
                num_elements * sizeof(float));
   }
