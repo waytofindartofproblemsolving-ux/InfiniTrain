@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -15,10 +16,20 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/scalar.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train {
+namespace nn::parallel {
+class Work;
+class ParamAndGradBuffer;
+}  // namespace nn::parallel
 namespace autograd {
 class Function;
+class LayoutView;
+class Transpose;
+class Split;
+class Slice;
+class NoOp;
 class AccumulateGrad;
 class PreAccumulateGradHook;
 class PostAccumulateGradHook;
@@ -42,6 +53,8 @@ class TensorBuffer {
  public:
   TensorBuffer(Device device, size_t size);
   ~TensorBuffer();
+  TensorBuffer(const TensorBuffer &) = delete;
+  TensorBuffer &operator=(const TensorBuffer &) = delete;
 
   void *DataPtr();
   const void *DataPtr() const;
@@ -57,13 +70,22 @@ class TensorBuffer {
 
 class Tensor : public std::enable_shared_from_this<Tensor> {
  public:
+  // A default or moved-from tensor can be destroyed or assigned to. A
+  // constructed scalar has an empty shape and one element. Copies share
+  // storage, mutation history and existing gradient/graph pointers. Use
+  // Detach for a data alias with fresh autograd metadata.
   Tensor() = default;
+  Tensor(const Tensor &) = default;
+  Tensor(Tensor &&) noexcept = default;
+  Tensor &operator=(const Tensor &) = default;
+  Tensor &operator=(Tensor &&) noexcept = default;
 
   Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
          bool requires_grad = false);
   Tensor(const std::vector<int64_t> &dims, DataType dtype)
       : Tensor(dims, dtype, Device()) {}
 
+  // Legacy flat-buffer bindings take byte offsets relative to tensor.DataPtr().
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
@@ -78,10 +100,24 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   void *DataPtr();
   const void *DataPtr() const;
 
+  // Logical byte count. Only a contiguous tensor exposes this many
+  // sequential bytes starting at DataPtr(), which already includes offset.
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
   size_t NumElements() const;
+  // Strides and StorageOffset are in elements of Dtype().
+  const std::vector<int64_t> &Strides() const;
+  int64_t Stride(int64_t dim) const;
+  int64_t StorageOffset() const;
+  bool SharesStorageWith(const Tensor &other) const;
+  bool HasInternalOverlap() const;
+  // Raw pointer writes must call MarkModified. Rebinding invalidates
+  // saved aliases of the previous binding and adopts the target counter.
+  uint64_t Version() const;
+  std::shared_ptr<const std::atomic<uint64_t>> VersionCounter() const;
+  void MarkModified();
+  bool HasUniqueStorage() const;
   DataType Dtype() const;
 
   void set_sequence_parallel(bool enabled);
@@ -153,10 +189,6 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -243,11 +275,19 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class nn::parallel::Work;
+  friend class nn::parallel::ParamAndGradBuffer;
+  friend class autograd::LayoutView;
+  friend class autograd::Transpose;
+  friend class autograd::Split;
+  friend class autograd::Slice;
+  friend class autograd::NoOp;
+  std::shared_ptr<Tensor> Alias(TensorLayout layout) const;
+
   std::shared_ptr<TensorBuffer> buffer_;
-  size_t offset_ = 0;
-  std::vector<int64_t> dims_;
-  size_t num_elements_ = 0;
-  DataType dtype_;
+  TensorLayout layout_;
+  std::shared_ptr<std::atomic<uint64_t>> version_;
+  DataType dtype_ = DataType::kFLOAT32;
 
   // autograd related
  public:
