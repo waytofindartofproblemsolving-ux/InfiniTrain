@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/comm.h"
 
+#include <stddef.h>
+
 #include <algorithm>
 #include <memory>
 #include <ostream>
