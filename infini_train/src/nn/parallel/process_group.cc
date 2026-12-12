@@ -5,10 +5,14 @@
 #include <algorithm>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <ostream>
 #include <ranges>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -17,7 +21,9 @@
 #include "infini_train/include/core/ccl/ccl_utils.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
+#include "infini_train/include/core/runtime/stream_guard.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/layout_feedback.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/rank.h"
 #include "infini_train/include/nn/parallel/work.h"
@@ -32,6 +38,126 @@ core::Stream *CreateOwnedStream(
       runtime_impl->CreateStreamWithPriority(device, priority);
   owned_streams.emplace_back(stream_raw);
   return stream_raw;
+}
+
+// A CCL operation consumes dense buffers. Stage non-contiguous reads and
+// writes on the communication stream, outside any CCL group, and record
+// completion only after all writes have reached their destination views.
+class Communication {
+ public:
+  Communication(std::string_view name, Device device, core::CclComm *comm,
+                core::Stream *stream, bool async)
+      : name_(name),
+        device_(device),
+        guard_(device),
+        runtime_(core::GetDeviceGuardImpl(device.type())),
+        stream_(stream),
+        async_(async),
+        work_(std::make_shared<Work>(device, comm)) {
+    runtime_->EventRecord(work_->ready_event(), runtime_->GetStream(device));
+    runtime_->StreamWaitEvent(stream_, work_->ready_event(), 0);
+  }
+
+  core::Stream *stream() const { return stream_; }
+
+  Tensor *Read(const std::shared_ptr<Tensor> &tensor, size_t index) {
+    Prepare(tensor);
+    if (tensor->IsContiguous()) {
+      return tensor.get();
+    }
+    reads_.push_back(MaterializeInput(tensor, name_, index, "CCL send buffer"));
+    return reads_.back().get();
+  }
+
+  Tensor *Write(const std::shared_ptr<Tensor> &tensor, size_t index,
+                bool in_place = false) {
+    Prepare(tensor);
+    CHECK(!tensor->HasInternalOverlap())
+        << "Overlapping CCL output in " << name_;
+    if (tensor->IsContiguous()) {
+      tensor->MarkModified();
+      return tensor.get();
+    }
+    auto packed =
+        in_place
+            ? MaterializeInput(tensor, name_, index, "CCL in-place buffer")
+            : MaterializeOutput(tensor, name_, index, "CCL receive buffer");
+    writes_.emplace_back(tensor, std::move(packed));
+    return writes_.back().second.get();
+  }
+
+  std::shared_ptr<Work> Finish() {
+    for (const auto &[output, packed] : writes_) {
+      output->CopyFrom(packed);
+    }
+    // TensorBuffer enqueues its free on the current stream.
+    reads_.clear();
+    writes_.clear();
+    stream_guard_.reset();
+    runtime_->EventRecord(work_->done_event(), stream_);
+    if (async_) {
+      return work_;
+    }
+    work_->WaitNonBlocking();
+    return nullptr;
+  }
+
+ private:
+  void Prepare(const std::shared_ptr<Tensor> &tensor) {
+    CHECK_NOTNULL(tensor);
+    CHECK_EQ(device_, tensor->GetDevice());
+    if (async_) {
+      work_->KeepAlive(tensor);
+    }
+    if (tensor->IsContiguous() || stream_guard_ ||
+        stream_ == runtime_->GetStream(device_)) {
+      return;
+    }
+    if (device_.IsPrivateUse1()) {
+      // External runtimes may not implement ExchangeStream yet. Serialize
+      // this transfer with the current stream without a host-side wait.
+      runtime_->EventRecord(work_->ready_event(), stream_);
+      stream_ = runtime_->GetStream(device_);
+      runtime_->StreamWaitEvent(stream_, work_->ready_event(), 0);
+    } else {
+      stream_guard_.emplace(device_, stream_);
+    }
+  }
+
+  std::string_view name_;
+  Device device_;
+  core::DeviceGuard guard_;
+  core::DeviceGuardImpl *runtime_;
+  core::Stream *stream_;
+  bool async_;
+  std::shared_ptr<Work> work_;
+  std::optional<core::StreamGuard> stream_guard_;
+  std::vector<std::shared_ptr<Tensor>> reads_;
+  std::vector<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>
+      writes_;
+};
+
+// Legacy DP operations enqueue on the current streams. Prepare the entire
+// list before GroupStart so its allocations and copies precede every transfer.
+std::vector<std::shared_ptr<Tensor>> PackForCommunication(
+    const std::vector<std::shared_ptr<Tensor>> &tensors, std::string_view op) {
+  std::vector<std::shared_ptr<Tensor>> packed;
+  packed.reserve(tensors.size());
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    packed.push_back(MaterializeInput(tensors[i], op, i, "CCL send buffer"));
+  }
+  return packed;
+}
+
+void CheckCollectiveShards(const std::shared_ptr<Tensor> &full,
+                           const std::shared_ptr<Tensor> &shard,
+                           int world_size) {
+  CHECK_NOTNULL(full);
+  CHECK_NOTNULL(shard);
+  CHECK(full->Dtype() == shard->Dtype());
+  CHECK_GT(world_size, 0);
+  CHECK_EQ(full->NumElements() % world_size, 0);
+  CHECK_EQ(full->NumElements() / world_size, shard->NumElements());
 }
 
 std::mutex g_process_group_factory_mutex;
@@ -159,25 +285,14 @@ std::shared_ptr<Work> ProcessGroup::AllReduce(
     const std::shared_ptr<Tensor> &tensor, comm::ReduceOpType reduce_op,
     bool async_op) const {
   auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  ccl_impl_->AllReduce(tensor->DataPtr(), tensor->DataPtr(),
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("AllReduce", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
+  auto *buffer = buffers.Write(tensor, 0, true);
+  ccl_impl_->AllReduce(buffer->DataPtr(), buffer->DataPtr(),
                        tensor->NumElements(), tensor->Dtype(), reduce_op, comm,
-                       comm_stream);
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  } else {
-    work->WaitNonBlocking();
-    return nullptr;
-  }
+                       buffers.stream());
+  return buffers.Finish();
 }
 
 std::shared_ptr<Work> ProcessGroup::Reduce(
@@ -192,73 +307,50 @@ std::shared_ptr<Work> ProcessGroup::Reduce(
   CHECK_LT(root_rank_in_group, world_size_);
 
   auto device = input->GetDevice();
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  ccl_impl_->Reduce(input->DataPtr(), output->DataPtr(), input->NumElements(),
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("Reduce", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
+  auto *src = buffers.Read(input, 1);
+  // Only the root receives data. A temporary on a non-root would overwrite
+  // its original output with uninitialized contents during writeback.
+  auto *dst = GetGroupRank(device.Rank().GlobalRank()) == root_rank_in_group
+                  ? buffers.Write(output, 0)
+                  : src;
+  ccl_impl_->Reduce(src->DataPtr(), dst->DataPtr(), input->NumElements(),
                     input->Dtype(), reduce_op, root_rank_in_group, comm,
-                    comm_stream);
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  }
-  work->WaitNonBlocking();
-  return nullptr;
+                    buffers.stream());
+  return buffers.Finish();
 }
 
 std::shared_ptr<Work> ProcessGroup::AllGather(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     bool async_op) const {
+  CheckCollectiveShards(output, input, world_size_);
   auto device = input->GetDevice();
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  ccl_impl_->AllGather(input->DataPtr(), output->DataPtr(),
-                       input->NumElements(), input->Dtype(), comm, comm_stream);
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  } else {
-    work->WaitNonBlocking();
-    return nullptr;
-  }
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("AllGather", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
+  auto *src = buffers.Read(input, 1);
+  auto *dst = buffers.Write(output, 0);
+  ccl_impl_->AllGather(src->DataPtr(), dst->DataPtr(), input->NumElements(),
+                       input->Dtype(), comm, buffers.stream());
+  return buffers.Finish();
 }
 
 std::shared_ptr<Work> ProcessGroup::ReduceScatter(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     comm::ReduceOpType reduce_op, bool async_op) const {
+  CheckCollectiveShards(input, output, world_size_);
   auto device = input->GetDevice();
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  ccl_impl_->ReduceScatter(input->DataPtr(), output->DataPtr(),
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("ReduceScatter", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
+  auto *src = buffers.Read(input, 1);
+  auto *dst = buffers.Write(output, 0);
+  ccl_impl_->ReduceScatter(src->DataPtr(), dst->DataPtr(),
                            output->NumElements(), input->Dtype(), reduce_op,
-                           comm, comm_stream);
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  } else {
-    work->WaitNonBlocking();
-    return nullptr;
-  }
+                           comm, buffers.stream());
+  return buffers.Finish();
 }
 
 std::shared_ptr<Work> ProcessGroup::Broadcast(
@@ -271,31 +363,18 @@ std::shared_ptr<Work> ProcessGroup::Broadcast(
 
   auto device = tensors[0]->GetDevice();
   auto group_rank = GetGroupRank(device.Rank().GlobalRank());
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  for (const auto &tensor : tensors) {
-    CHECK_NOTNULL(tensor);
-    CHECK_EQ(device, tensor->GetDevice());
-    const void *send_buffer =
-        (group_rank == root_rank_in_group) ? tensor->DataPtr() : nullptr;
-    ccl_impl_->Broadcast(send_buffer, tensor->DataPtr(), tensor->NumElements(),
-                         tensor->Dtype(), root_rank_in_group, comm,
-                         comm_stream);
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("Broadcast", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
+  const bool root = group_rank == root_rank_in_group;
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    auto *buffer =
+        root ? buffers.Read(tensors[i], i) : buffers.Write(tensors[i], i);
+    ccl_impl_->Broadcast(root ? buffer->DataPtr() : nullptr, buffer->DataPtr(),
+                         buffer->NumElements(), buffer->Dtype(),
+                         root_rank_in_group, comm, buffers.stream());
   }
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  } else {
-    work->WaitNonBlocking();
-    return nullptr;
-  }
+  return buffers.Finish();
 }
 
 std::shared_ptr<Work> ProcessGroup::Scatter(
@@ -309,11 +388,6 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
 
   auto device = output_tensors[0]->GetDevice();
   auto group_rank = GetGroupRank(device.Rank().GlobalRank());
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
   for (const auto &output_tensor : output_tensors) {
     CHECK_NOTNULL(output_tensor);
     CHECK_EQ(device, output_tensor->GetDevice());
@@ -341,47 +415,44 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
         << "Only root rank should provide scatter input tensors.";
   }
 
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("Scatter", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
   if (is_root) {
-    for (size_t tensor_idx = 0; tensor_idx < num_outputs; ++tensor_idx) {
-      const auto &input_tensor =
-          input_tensors[static_cast<size_t>(group_rank) * num_outputs +
-                        tensor_idx];
-      runtime_impl_->MemcpyAsync(
-          output_tensors[tensor_idx]->DataPtr(), input_tensor->DataPtr(),
-          input_tensor->SizeInBytes(), core::MemcpyKind::kD2D, comm_stream);
+    std::vector<Tensor *> sources;
+    for (size_t i = 0; i < input_tensors.size(); ++i) {
+      sources.push_back(buffers.Read(input_tensors[i], i));
     }
-
+    for (size_t i = 0; i < num_outputs; ++i) {
+      auto *dst = buffers.Write(output_tensors[i], i);
+      const auto *src = sources[group_rank * num_outputs + i];
+      runtime_impl_->MemcpyAsync(dst->DataPtr(), src->DataPtr(),
+                                 src->SizeInBytes(), core::MemcpyKind::kD2D,
+                                 buffers.stream());
+    }
     core::CclGroupGuard ccl_group_guard(device.type());
     for (int rank = 0; rank < world_size_; ++rank) {
       if (rank == group_rank) {
         continue;
       }
-      for (size_t tensor_idx = 0; tensor_idx < num_outputs; ++tensor_idx) {
-        const auto &input_tensor =
-            input_tensors[static_cast<size_t>(rank) * num_outputs + tensor_idx];
-        ccl_impl_->Send(input_tensor->DataPtr(), input_tensor->NumElements(),
-                        input_tensor->Dtype(), rank, comm, comm_stream);
+      for (size_t i = 0; i < num_outputs; ++i) {
+        auto *src = sources[rank * num_outputs + i];
+        ccl_impl_->Send(src->DataPtr(), src->NumElements(), src->Dtype(), rank,
+                        comm, buffers.stream());
       }
     }
   } else {
+    std::vector<Tensor *> destinations;
+    for (size_t i = 0; i < num_outputs; ++i) {
+      destinations.push_back(buffers.Write(output_tensors[i], i));
+    }
     core::CclGroupGuard ccl_group_guard(device.type());
-    for (const auto &output_tensor : output_tensors) {
-      ccl_impl_->Recv(output_tensor->DataPtr(), output_tensor->NumElements(),
-                      output_tensor->Dtype(), root_rank_in_group, comm,
-                      comm_stream);
+    for (auto *dst : destinations) {
+      ccl_impl_->Recv(dst->DataPtr(), dst->NumElements(), dst->Dtype(),
+                      root_rank_in_group, comm, buffers.stream());
     }
   }
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  } else {
-    work->WaitNonBlocking();
-    return nullptr;
-  }
+  return buffers.Finish();
 }
 
 std::shared_ptr<Work> ProcessGroup::AlltoAll(
@@ -393,25 +464,15 @@ std::shared_ptr<Work> ProcessGroup::AlltoAll(
   CHECK_EQ(input->NumElements(), output->NumElements());
   CHECK_EQ(input->NumElements() % world_size_, 0)
       << "AlltoAll input must be evenly divisible by world size";
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  ccl_impl_->AlltoAll(input->DataPtr(), output->DataPtr(),
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("AlltoAll", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
+  auto *src = buffers.Read(input, 1);
+  auto *dst = buffers.Write(output, 0);
+  ccl_impl_->AlltoAll(src->DataPtr(), dst->DataPtr(),
                       input->NumElements() / world_size_, input->Dtype(), comm,
-                      comm_stream);
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  } else {
-    work->WaitNonBlocking();
-    return nullptr;
-  }
+                      buffers.stream());
+  return buffers.Finish();
 }
 
 std::shared_ptr<Work> ProcessGroup::Send(
@@ -419,28 +480,15 @@ std::shared_ptr<Work> ProcessGroup::Send(
     bool async_op) const {
   CHECK_GT(tensors.size(), 0);
   auto device = tensors[0]->GetDevice();
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  for (const auto &tensor : tensors) {
-    CHECK_NOTNULL(tensor);
-    CHECK_EQ(device, tensor->GetDevice());
-    ccl_impl_->Send(tensor->DataPtr(), tensor->NumElements(), tensor->Dtype(),
-                    dest_rank, comm, comm_stream);
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("Send", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    auto *src = buffers.Read(tensors[i], i);
+    ccl_impl_->Send(src->DataPtr(), src->NumElements(), src->Dtype(), dest_rank,
+                    comm, buffers.stream());
   }
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  } else {
-    work->WaitNonBlocking();
-    return nullptr;
-  }
+  return buffers.Finish();
 }
 
 std::shared_ptr<Work> ProcessGroup::Recv(
@@ -448,28 +496,15 @@ std::shared_ptr<Work> ProcessGroup::Recv(
     bool async_op) const {
   CHECK_GT(tensors.size(), 0);
   auto device = tensors[0]->GetDevice();
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  for (const auto &tensor : tensors) {
-    CHECK_NOTNULL(tensor);
-    CHECK_EQ(device, tensor->GetDevice());
-    ccl_impl_->Recv(tensor->DataPtr(), tensor->NumElements(), tensor->Dtype(),
-                    src_rank, comm, comm_stream);
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("Recv", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    auto *dst = buffers.Write(tensors[i], i);
+    ccl_impl_->Recv(dst->DataPtr(), dst->NumElements(), dst->Dtype(), src_rank,
+                    comm, buffers.stream());
   }
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  } else {
-    work->WaitNonBlocking();
-    return nullptr;
-  }
+  return buffers.Finish();
 }
 
 std::shared_ptr<Work> ProcessGroup::BatchSendRecv(const std::vector<P2POp> &ops,
@@ -477,40 +512,34 @@ std::shared_ptr<Work> ProcessGroup::BatchSendRecv(const std::vector<P2POp> &ops,
   CHECK_GT(ops.size(), 0);
   CHECK_NOTNULL(ops[0].tensor);
   auto device = ops[0].tensor->GetDevice();
-  core::DeviceGuard guard(device);
-  auto *compute_stream = runtime_impl_->GetStream(device);
-  auto *comm_stream = device_stream_map_.at(device.index());
-  auto comm = device_comm_map_.at(device.index());
-
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-
+  auto *comm = device_comm_map_.at(device.index());
+  Communication buffers("BatchSendRecv", device, comm,
+                        device_stream_map_.at(device.index()), async_op);
+  std::vector<Tensor *> packed;
+  packed.reserve(ops.size());
+  for (const auto &op : ops) {
+    CHECK_GE(op.peer_rank, 0);
+    CHECK_LT(op.peer_rank, world_size_);
+    packed.push_back(op.type == P2POpType::kSend
+                         ? buffers.Read(op.tensor, packed.size())
+                         : buffers.Write(op.tensor, packed.size()));
+  }
   {
     core::CclGroupGuard ccl_group_guard(backend_);
-    for (const auto &op : ops) {
-      CHECK_NOTNULL(op.tensor);
-      CHECK_EQ(device, op.tensor->GetDevice());
-      CHECK_GE(op.peer_rank, 0);
-      CHECK_LT(op.peer_rank, world_size_);
-      if (op.type == P2POpType::kSend) {
-        ccl_impl_->Send(op.tensor->DataPtr(), op.tensor->NumElements(),
-                        op.tensor->Dtype(), op.peer_rank, comm, comm_stream);
+    for (size_t i = 0; i < ops.size(); ++i) {
+      auto *tensor = packed[i];
+      if (ops[i].type == P2POpType::kSend) {
+        ccl_impl_->Send(tensor->DataPtr(), tensor->NumElements(),
+                        tensor->Dtype(), ops[i].peer_rank, comm,
+                        buffers.stream());
       } else {
-        ccl_impl_->Recv(op.tensor->DataPtr(), op.tensor->NumElements(),
-                        op.tensor->Dtype(), op.peer_rank, comm, comm_stream);
+        ccl_impl_->Recv(tensor->DataPtr(), tensor->NumElements(),
+                        tensor->Dtype(), ops[i].peer_rank, comm,
+                        buffers.stream());
       }
     }
   }
-
-  runtime_impl_->EventRecord(work->done_event(), comm_stream);
-
-  if (async_op) {
-    return work;
-  } else {
-    work->WaitNonBlocking();
-    return nullptr;
-  }
+  return buffers.Finish();
 }
 
 std::vector<std::shared_ptr<Tensor>> ProcessGroup::BroadCast_(
@@ -541,11 +570,12 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::BroadCast_(
   }
   CHECK_NE(root, -1) << "Root not found in input devices";
 
+  auto packed = PackForCommunication(input_tensors, "Broadcast");
   core::CclGroupGuard ccl_group_guard(devices[0].type());
   for (size_t i = 0; i < devices.size(); ++i) {
     core::DeviceGuard guard(devices[i]);
     for (size_t j = 0; j < input_tensors.size(); ++j) {
-      const auto &input_tensor = input_tensors[j];
+      const auto &input_tensor = packed[j];
       const void *send_buffer =
           (static_cast<int>(i) == root ? input_tensor->DataPtr() : nullptr);
       ccl_impl_->Broadcast(send_buffer,
@@ -586,11 +616,15 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::ReduceAddCoalesced(
   }
   CHECK_NE(root, -1) << "Destination device not found in grads group";
 
+  std::vector<std::vector<std::shared_ptr<Tensor>>> packed;
+  for (const auto &group : grads) {
+    packed.push_back(PackForCommunication(group, "ReduceAddCoalesced"));
+  }
   core::CclGroupGuard ccl_group_guard(devices[0].type());
   for (size_t i = 0; i < grads.size(); ++i) {
     core::DeviceGuard guard(devices[i]);
     for (size_t j = 0; j < grads[i].size(); ++j) {
-      const auto &grad = grads[i][j];
+      const auto &grad = packed[i][j];
       ccl_impl_->Reduce(grad->DataPtr(), outputs[j]->DataPtr(),
                         grad->NumElements(), grad->Dtype(),
                         comm::ReduceOpType::kSum, root, comms[i], streams[i]);

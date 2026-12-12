@@ -3,9 +3,16 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include "infini_train/include/device.h"
+
+namespace infini_train {
+class Tensor;
+class TensorBuffer;
+}  // namespace infini_train
 
 namespace infini_train::core {
 class CclComm;
@@ -22,6 +29,9 @@ class Work {
   bool WaitBlocking(
       std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
   bool WaitNonBlocking();
+
+  // Retain storage, without retaining the caller's autograd graph.
+  void KeepAlive(const std::shared_ptr<Tensor> &tensor);
 
   bool IsCompleted() const;
   bool IsSuccess() const;
@@ -43,6 +53,7 @@ class Work {
   core::Event *done_event_ = nullptr;
   core::CclComm *comm_ = nullptr;
 
+  mutable std::vector<std::shared_ptr<TensorBuffer>> buffers_;
   mutable std::mutex mutex_;
   std::exception_ptr exception_;
   std::atomic<bool> completed_{false};

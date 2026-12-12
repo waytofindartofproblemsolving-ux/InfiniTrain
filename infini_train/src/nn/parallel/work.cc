@@ -1,5 +1,6 @@
 #include "infini_train/include/nn/parallel/work.h"
 
+#include <algorithm>
 #include <compare>
 #include <ostream>
 #include <ratio>
@@ -15,6 +16,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/tensor.h"
 
 namespace infini_train::nn::parallel {
 namespace {
@@ -32,7 +34,16 @@ Work::Work(Device device, core::CclComm *comm) : device_(device), comm_(comm) {
   impl->EventCreateWithFlags(&done_event_, core::EventFlag::kDisableTiming);
 }
 
+void Work::KeepAlive(const std::shared_ptr<Tensor> &tensor) {
+  buffers_.push_back(tensor->buffer_);
+}
+
 Work::~Work() {
+  // An abandoned async handle still needs a stream dependency before its last
+  // storage reference can enqueue a free. Do not synchronize the host.
+  if (!buffers_.empty()) {
+    WaitNonBlocking();
+  }
   auto *impl = core::GetDeviceGuardImpl(device_.type());
   if (ready_event_) {
     impl->EventDestroy(ready_event_);
@@ -87,6 +98,8 @@ bool Work::WaitNonBlocking() {
   auto *impl = core::GetDeviceGuardImpl(device_.type());
   auto *stream = impl->GetStream(device_);
   impl->StreamWaitEvent(stream, done_event_, 0);
+  std::lock_guard<std::mutex> lock(mutex_);
+  buffers_.clear();
   return true;
 }
 
@@ -97,6 +110,8 @@ void Work::Synchronize() const {
   CHECK(status == core::RuntimeStatus::kSuccess)
       << "Work::Synchronize failed, status="
       << core::RuntimeStatusToString(status);
+  std::lock_guard<std::mutex> lock(mutex_);
+  buffers_.clear();
 }
 
 bool Work::IsCompleted() const {
@@ -143,6 +158,10 @@ bool Work::CheckCclStatus() {
                              core::CclStatusToString(async_error))));
       return false;
     }
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    buffers_.clear();
   }
   success_.store(true, std::memory_order_release);
   completed_.store(true, std::memory_order_release);
