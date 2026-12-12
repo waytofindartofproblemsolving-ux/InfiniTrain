@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 
@@ -29,6 +31,7 @@
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -36,6 +39,29 @@
 #include "infini_train/include/tensor_layout.h"
 
 namespace infini_train {
+namespace {
+// Finish the transfer before host storage is read, modified or released.
+// A CUDA stream synchronization can trim the async allocator's pool on every
+// batch. Query just this copy's completion marker without changing pool policy.
+void WaitForHostCopy(core::DeviceGuardImpl *impl, core::Stream *stream) {
+  if (impl->Type() != Device::DeviceType::kCUDA) {
+    impl->SynchronizeStream(stream);
+    return;
+  }
+  core::Event *done = nullptr;
+  impl->EventCreateWithFlags(&done, core::EventFlag::kDisableTiming);
+  impl->EventRecord(done, stream);
+  auto status = impl->EventQuery(done);
+  while (status == core::RuntimeStatus::kNotReady) {
+    std::this_thread::sleep_for(std::chrono::microseconds(10));
+    status = impl->EventQuery(done);
+  }
+  impl->EventDestroy(done);
+  CHECK(status == core::RuntimeStatus::kSuccess)
+      << "Host copy failed: " << core::RuntimeStatusToString(status);
+}
+}  // namespace
+
 PrintOptions &PrintOptions::Get() {
   static PrintOptions instance;
   return instance;
@@ -101,7 +127,7 @@ Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
       DataPtr(), data, SizeInBytes(),
       device.IsCPU() ? core::MemcpyKind::kD2D : core::MemcpyKind::kH2D,
       impl->GetStream(device));
-  if (!device.IsCPU()) impl->SynchronizeStream(impl->GetStream(device));
+  if (!device.IsCPU()) WaitForHostCopy(impl, impl->GetStream(device));
 }
 
 void Tensor::SetData(const Tensor &tensor, size_t offset, bool preserve_data) {
@@ -300,6 +326,12 @@ void Tensor::CopyFrom(const Tensor &src) {
     CopyFrom(packed);
     return;
   }
+  if (dst_dev != src_dev && !src_dev.IsCPU() && !dst_dev.IsCPU()) {
+    Tensor staging(Dims(), dtype_, Device());
+    staging.CopyFrom(src);
+    CopyFrom(staging);
+    return;
+  }
   MarkModified();
   if (dst_dev == src_dev && (!IsContiguous() || !src.IsContiguous())) {
     core::DeviceGuard guard(dst_dev);
@@ -335,21 +367,14 @@ void Tensor::CopyFrom(const Tensor &src) {
     auto *impl = core::GetDeviceGuardImpl(src_dev.type());
     impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kD2H,
                       impl->GetStream(src_dev));
-    impl->SynchronizeStream(impl->GetStream(src_dev));
-  } else if (src_dev.type() == Device::DeviceType::kCPU) {
+    WaitForHostCopy(impl, impl->GetStream(src_dev));
+  } else {
     // The host owner (including a packed temporary) can die on return.
     core::DeviceGuard guard(dst_dev);
     auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
     impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kH2D,
                       impl->GetStream(dst_dev));
-    impl->SynchronizeStream(impl->GetStream(dst_dev));
-  } else {
-    // TODO(dcj): maybe support p2p api later
-    // P2P
-    //  1. D2H
-    Tensor cpu_tensor(Dims(), dtype_, Device());
-    cpu_tensor.CopyFrom(src);
-    CopyFrom(cpu_tensor);
+    WaitForHostCopy(impl, impl->GetStream(dst_dev));
   }
 }
 

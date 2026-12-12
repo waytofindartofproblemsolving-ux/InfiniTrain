@@ -283,6 +283,10 @@ TEST(StridedCommunicationTest, CrossDeviceCopiesAndMissingShardGradient) {
   auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 4},
                                     DataType::kFLOAT32, first);
   auto other = std::make_shared<Tensor>(x->Dims(), x->Dtype(), second);
+  const auto version = other->Version();
+  other->CopyFrom(x);
+  EXPECT_EQ(other->Version(), version + 1);
+  ExpectTensorFloatEqual(other, {0, 1, 2, 3, 4, 5, 6, 7});
   other->Fill(-1.0f);
   other->Slice(1, 1, 4, 2)->CopyFrom(x->Slice(1, 0, 4, 2)->Transpose(0, 1));
   ExpectTensorFloatEqual(other, {-1, 0, -1, 4, -1, 2, -1, 6});
