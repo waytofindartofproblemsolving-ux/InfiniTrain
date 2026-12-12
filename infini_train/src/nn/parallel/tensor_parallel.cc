@@ -78,8 +78,10 @@ std::shared_ptr<Tensor> SplitAlongLastDim(
           ->Get(GetTensorParallelProcessGroupName(device.Rank().GlobalRank()));
   auto rank = tp_group->GetGroupRank(device.Rank().GlobalRank());
 
-  auto last_dim_size = tensor->Dims().back() / world_size;
-  auto shards = tensor->Split(last_dim_size, -1);
+  CHECK(!tensor->Dims().empty());
+  CHECK_EQ(tensor->Dims().back() % world_size, 0)
+      << "Tensor parallelism requires equal-sized shards";
+  auto shards = tensor->Chunk(world_size, -1);
   return shards[rank]->Contiguous();
 }
 
@@ -269,17 +271,13 @@ std::shared_ptr<Tensor> GatherSequenceMajor(
   return gathered;
 }
 
-// A contiguous sequence-major rank shard. Tensor's offset constructor shares
-// storage.
+// Sequence-major inputs may be transposed views of batch-major activations.
 std::shared_ptr<Tensor> SequenceChunk(const std::shared_ptr<Tensor> &tensor,
                                       int rank, int tp_size) {
-  CHECK(tensor->IsContiguous());
   CHECK_GT(tensor->Dims()[0], 0);
   CHECK_EQ(tensor->Dims()[0] % tp_size, 0);
-  auto dims = tensor->Dims();
-  dims[0] /= tp_size;
-  return std::make_shared<Tensor>(
-      *tensor, rank * (tensor->SizeInBytes() / tp_size), dims);
+  const auto length = tensor->Dims()[0] / tp_size;
+  return tensor->Narrow(0, rank * length, length);
 }
 
 // Pipeline ring AllGather with Column forward or Row dgrad GEMMs.

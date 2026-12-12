@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace infini_train {
@@ -23,6 +24,8 @@ struct TensorLayout {
   int64_t Span() const;
   int64_t OffsetAt(int64_t linear) const;
 
+  // Resolve -1 and strides in one pass. The flag requests a logical copy.
+  std::pair<TensorLayout, bool> Reshape(Shape shape) const;
   std::optional<TensorLayout> View(Shape shape) const;
   TensorLayout Slice(const Shape &starts, const Shape &ends,
                      const Shape &steps) const;

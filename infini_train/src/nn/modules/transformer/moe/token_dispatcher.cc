@@ -88,7 +88,8 @@ MoEAllGatherTokenDispatcher::DispatchPreprocess(
     const std::shared_ptr<Tensor> &probs) {
   hidden_shape_ = tokens->Dims();
   routing_map_ = routing_map;
-  return {tokens->View({routing_map->Dims()[0], hidden_shape_.back()}), probs};
+  return {tokens->Reshape({routing_map->Dims()[0], hidden_shape_.back()}),
+          probs};
 }
 
 std::vector<std::shared_ptr<Tensor>> MoEAllGatherTokenDispatcher::TokenDispatch(

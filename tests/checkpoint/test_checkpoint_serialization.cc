@@ -241,6 +241,25 @@ TEST_P(CheckpointSerializationTest, SaveAndLoadModelFP32) {
   std::filesystem::remove_all(dir);
 }
 
+TEST_P(CheckpointSerializationTest, SavesStridedViewsInLogicalOrder) {
+  const float data[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 4},
+                                    DataType::kFLOAT32, GetDevice());
+  auto view = x->Slice(1, 1, 4, 2)->Transpose(0, 1);
+  auto broadcast = x->Narrow(0, 1, 1)->Expand({2, 4});
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("test_ckpt_views_" + GetDevice().ToString() + ".bin");
+  Checkpoint::SaveStateDictFile(path,
+                                {{"view", view}, {"expanded", broadcast}});
+  auto restored = Checkpoint::LoadStateDictFile(path);
+  std::filesystem::remove(path);
+  EXPECT_TRUE(restored.at("view")->IsContiguous());
+  EXPECT_EQ(restored.at("view")->Dims(), view->Dims());
+  test::ExpectTensorFloatEqual(restored.at("view"), {1, 5, 3, 7});
+  test::ExpectTensorFloatEqual(restored.at("expanded"),
+                               {4, 5, 6, 7, 4, 5, 6, 7});
+}
+
 TEST_P(CheckpointSerializationTest, DirectMetadataOffsetSupportsColumnSlices) {
   auto dir = std::filesystem::temp_directory_path() / "test_ckpt_region";
   std::filesystem::remove_all(dir);

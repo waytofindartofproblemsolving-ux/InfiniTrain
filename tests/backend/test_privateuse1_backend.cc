@@ -235,6 +235,18 @@ TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
       TensorAccess::kReadWrite);
   EXPECT_EQ(KernelLayout::ForRegistration("Cast", false).Access(0),
             TensorAccess::kRead);
+
+  auto column = tensor->Narrow(1, 1, 1);
+  EXPECT_FALSE(column->IsContiguous());
+  column->Fill(Scalar(5.0F));
+  for (size_t i = 0; i < tensor->NumElements(); ++i) {
+    EXPECT_FLOAT_EQ(data[i], i % 3 == 1 ? 5.0F : 3.0F);
+  }
+  auto packed = tensor->Transpose(0, 1)->Contiguous();
+  EXPECT_TRUE(packed->IsContiguous());
+  const auto *values = static_cast<const float *>(packed->DataPtr());
+  EXPECT_FLOAT_EQ(values[2], 5.0F);
+  EXPECT_FLOAT_EQ(values[3], 5.0F);
 }
 
 }  // namespace

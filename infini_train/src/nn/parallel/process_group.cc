@@ -160,6 +160,14 @@ void CheckCollectiveShards(const std::shared_ptr<Tensor> &full,
   CHECK_EQ(full->NumElements() / world_size, shard->NumElements());
 }
 
+int64_t NormalizeTransferDim(const Tensor &tensor, int64_t dim) {
+  const auto rank = static_cast<int64_t>(tensor.Dims().size());
+  if (dim < 0) dim += rank;
+  CHECK_GE(dim, 0);
+  CHECK_LT(dim, rank);
+  return dim;
+}
+
 std::mutex g_process_group_factory_mutex;
 std::unique_ptr<ProcessGroupFactory> g_process_group_factory_instance = nullptr;
 }  // namespace
@@ -637,8 +645,14 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::ReduceAddCoalesced(
 std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
     const std::shared_ptr<Tensor> &tensor, std::vector<Device> devices,
     int64_t dim) const {
+  CHECK_NOTNULL(tensor);
+  CHECK(!devices.empty());
+  dim = NormalizeTransferDim(*tensor, dim);
+  CHECK_EQ(tensor->Dims()[dim] % devices.size(), 0)
+      << "Scatter requires equal-sized shards";
   std::vector<std::shared_ptr<Tensor>> outputs;
-  auto split_tensors = tensor->Split(tensor->Dims()[dim] / devices.size(), dim);
+  auto split_tensors =
+      PackForCommunication(tensor->Chunk(devices.size(), dim), "Scatter");
   std::vector<core::Stream *> streams;
   std::vector<core::CclComm *> comms;
   int src_rank = -1;
@@ -669,6 +683,10 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
 std::shared_ptr<Tensor> ProcessGroup::Gather(
     const std::vector<std::shared_ptr<Tensor>> &tensors, Device destination,
     int64_t dim) const {
+  CHECK(!tensors.empty());
+  CHECK_NOTNULL(tensors[0]);
+  dim = NormalizeTransferDim(*tensors[0], dim);
+  const auto &reference = tensors[0]->Dims();
   int64_t num_devices = static_cast<int64_t>(tensors.size());
   auto dtype = tensors[0]->Dtype();
   int64_t total_dim = 0;
@@ -679,6 +697,16 @@ std::shared_ptr<Tensor> ProcessGroup::Gather(
 
   int dest_rank = -1;
   for (size_t i = 0; i < tensors.size(); ++i) {
+    CHECK_NOTNULL(tensors[i]);
+    CHECK(tensors[i]->Dtype() == dtype);
+    const auto &shape = tensors[i]->Dims();
+    CHECK_EQ(shape.size(), reference.size());
+    for (size_t axis = 0; axis < shape.size(); ++axis) {
+      if (axis != dim) {
+        CHECK_EQ(shape[axis], reference[axis]);
+      }
+    }
+    CHECK_LE(shape[dim], std::numeric_limits<int64_t>::max() - total_dim);
     auto device = tensors[i]->GetDevice();
     if (device == destination) {
       dest_rank = static_cast<int>(i);
@@ -686,28 +714,41 @@ std::shared_ptr<Tensor> ProcessGroup::Gather(
     streams.push_back(runtime_impl_->GetStream(device));
     comms.push_back(device_comm_map_.at(device.index()));
     devices.push_back(device);
-    total_dim += tensors[i]->Dims()[dim];
+    total_dim += shape[dim];
   }
 
-  std::vector<int64_t> out_dims = tensors[0]->Dims();
+  auto out_dims = reference;
   out_dims[dim] = total_dim;
   auto output = std::make_shared<Tensor>(out_dims, dtype, destination);
   CHECK_NE(dest_rank, -1)
       << "Destination device not found in input tensors's devices";
 
-  core::CclGroupGuard ccl_group_guard(devices[0].type());
+  auto packed = PackForCommunication(tensors, "Gather");
+  std::vector<std::shared_ptr<Tensor>> slices, receives;
   int64_t offset = 0;
-  for (size_t i = 0; i < num_devices; ++i) {
-    core::DeviceGuard guard(devices[i]);
-    auto &tensor = tensors[i];
-    size_t num_elements = tensor->NumElements();
-    void *send_ptr = tensor->DataPtr();
-    auto *recv_ptr = static_cast<int8_t *>(output->DataPtr()) + offset;
-    ccl_impl_->Send(send_ptr, num_elements, dtype, dest_rank, comms[i],
-                    streams[i]);
-    ccl_impl_->Recv(recv_ptr, num_elements, dtype, i, comms[dest_rank],
-                    streams[dest_rank]);
-    offset += tensor->SizeInBytes();
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    const auto length = tensors[i]->Dims()[dim];
+    auto view = output->Narrow(dim, offset, length);
+    slices.push_back(view);
+    receives.push_back(
+        MaterializeOutput(view, "Gather", i, "CCL receive buffer"));
+    offset += length;
+  }
+  {
+    core::CclGroupGuard ccl_group_guard(devices[0].type());
+    for (size_t i = 0; i < num_devices; ++i) {
+      core::DeviceGuard guard(devices[i]);
+      const size_t num_elements = packed[i]->NumElements();
+      ccl_impl_->Send(packed[i]->DataPtr(), num_elements, dtype, dest_rank,
+                      comms[i], streams[i]);
+      ccl_impl_->Recv(receives[i]->DataPtr(), num_elements, dtype, i,
+                      comms[dest_rank], streams[dest_rank]);
+    }
+  }
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    if (receives[i].get() != slices[i].get()) {
+      slices[i]->CopyFrom(receives[i]);
+    }
   }
   return output;
 }

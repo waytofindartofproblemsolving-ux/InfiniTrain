@@ -47,19 +47,15 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
+    auto restored =
+        entry.unpack ? entry.unpack(entry.hook_state) : entry.tensor;
     if (entry.counter) {
       CHECK(
           (!entry.tensor || entry.counter == entry.tensor->VersionCounter()) &&
           entry.version == entry.counter->load(std::memory_order_relaxed))
           << "Tensor saved for backward was modified in-place";
     }
-    if (entry.tensor) {
-      saved_tensors.push_back(entry.tensor);
-    } else if (entry.unpack) {
-      saved_tensors.push_back(entry.unpack(entry.hook_state));
-    } else {
-      saved_tensors.push_back(nullptr);
-    }
+    saved_tensors.push_back(std::move(restored));
   }
   return saved_tensors;
 }

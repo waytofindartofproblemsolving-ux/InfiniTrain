@@ -47,6 +47,30 @@ std::vector<int64_t> TensorValues(const std::shared_ptr<Tensor> &tensor) {
 }
 }  // namespace
 
+TEST(DataLoaderTest, StacksViewsInLogicalOrder) {
+  class Samples final : public Dataset {
+   public:
+    size_t Size() const override { return 2; }
+    std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> operator[](
+        size_t i) const override {
+      auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                           DataType::kINT64);
+      auto *p = static_cast<int64_t *>(base->DataPtr());
+      for (int j = 0; j < 8; ++j) p[j] = j + 10 * i;
+      return {base->Slice(1, 1, 4, 2)->Transpose(0, 1),
+              base->Narrow(0, 0, 1)->Expand({2, 4})};
+    }
+  };
+  DataLoader loader(std::make_shared<Samples>(), 2);
+  auto [data, labels] = *loader.begin();
+  EXPECT_EQ(data->Dims(), (std::vector<int64_t>{2, 4}));
+  EXPECT_EQ(TensorValues(data),
+            (std::vector<int64_t>{1, 5, 3, 7, 11, 15, 13, 17}));
+  EXPECT_EQ(TensorValues(labels),
+            (std::vector<int64_t>{0, 1, 2, 3, 0, 1, 2, 3, 10, 11, 12, 13, 10,
+                                  11, 12, 13}));
+}
+
 TEST(DataLoaderTest, RejectsInvalidConstructorArguments) {
   EXPECT_DEATH({ DataLoader loader(nullptr, 2); }, "dataset must not be null");
   EXPECT_DEATH({ DataLoader loader(std::make_shared<IndexDataset>(5), 0); },

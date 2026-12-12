@@ -97,6 +97,12 @@ int64_t TensorLayout::OffsetAt(int64_t linear) const {
 }
 
 std::optional<TensorLayout> TensorLayout::View(Shape shape) const {
+  auto [layout, copy] = Reshape(std::move(shape));
+  if (copy) return std::nullopt;
+  return layout;
+}
+
+std::pair<TensorLayout, bool> TensorLayout::Reshape(Shape shape) const {
   int infer = -1;
   int64_t known = 1;
   for (size_t i = 0; i < shape.size(); ++i) {
@@ -111,10 +117,10 @@ std::optional<TensorLayout> TensorLayout::View(Shape shape) const {
     CHECK_GT(known, 0) << "Ambiguous empty view";
     shape[infer] = numel / known;
   }
-  if (shape == sizes) return *this;
+  if (shape == sizes) return {*this, false};
   TensorLayout result(std::move(shape), offset);
   CHECK_EQ(result.numel, numel) << "Invalid view size";
-  if (IsContiguous()) return result;
+  if (IsContiguous()) return {std::move(result), false};
 
   // Factor each contiguous run independently, working from the innermost
   // axis. Splitting a run is legal, crossing a gap or permutation is not.
@@ -135,10 +141,10 @@ std::optional<TensorLayout> TensorLayout::View(Shape shape) const {
       result.strides[dst] = Product(consumed, unit);
       consumed *= result.sizes[dst--];
     }
-    if (consumed != run) return std::nullopt;
+    if (consumed != run) return {TensorLayout(std::move(result.sizes)), true};
   }
-  if (dst >= 0) return std::nullopt;
-  return result;
+  if (dst >= 0) return {TensorLayout(std::move(result.sizes)), true};
+  return {std::move(result), false};
 }
 
 TensorLayout TensorLayout::Slice(const Shape &starts, const Shape &ends,

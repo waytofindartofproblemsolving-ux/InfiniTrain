@@ -96,6 +96,8 @@ class Split : public Function {
  public:
   static constexpr char kType[] = "SplitFunction";
 
+  Split(const std::vector<int64_t> &sizes, int dim)
+      : Function(kType), sizes_(sizes), dim_(dim) {}
   Split(int64_t split_size, int dim = 0)
       : Function(kType), split_size_(split_size), dim_(dim) {}
 
@@ -108,8 +110,9 @@ class Split : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  const int64_t split_size_ = 0;
-  const int dim_ = 0;
+  int64_t split_size_ = -1;
+  std::vector<int64_t> sizes_;
+  int dim_ = 0;
   std::vector<int64_t> input_dims_;
 };
 
@@ -167,6 +170,7 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  std::vector<int64_t> input_dims_;
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
