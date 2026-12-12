@@ -232,7 +232,17 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Forward(
 
   // TODO(zbl): RNG state is not captured yet. Dropout or random ops are not
   // supported.
-  return forward_fn_(input_tensors);
+  auto outputs = forward_fn_(input_tensors);
+  for (auto &output : outputs) {
+    // Apply installs the checkpoint node on the output. Keep the original
+    // input's leaf status and incoming edges intact for identity functions.
+    if (output && std::find_if(input_tensors.begin(), input_tensors.end(),
+                               [&](const auto &input) {
+                                 return input.get() == output.get();
+                               }) != input_tensors.end())
+      output = output->Detach();
+  }
+  return outputs;
 }
 
 void CheckpointFunction::SetupContext(

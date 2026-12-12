@@ -69,10 +69,10 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
-      tensor_->set_grad(new_grad);
+      auto owned = std::make_shared<Tensor>(grad_output->Dims(),
+                                            grad_output->Dtype(), device);
+      owned->CopyFrom(grad_output);
+      tensor_->set_grad(owned);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();
     if (post_hook != nullptr) {

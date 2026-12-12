@@ -709,24 +709,23 @@ bool Tensor::ConsumeGradOverwriteFlag() {
 void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
                       bool create_graph) const {
   CHECK(!retain_graph && !create_graph) << "Not implemented yet!";
-  if (grad_fn_) {
-    if (!gradient) {
-      CHECK_EQ(Dims().size(), 0);
-      gradient =
-          std::make_shared<Tensor>(std::vector<int64_t>{}, dtype_, GetDevice());
-      gradient->Fill(1.0);
-    } else {
-      CHECK_EQ(static_cast<int>(GetDevice().type()),
-               static_cast<int>(gradient->GetDevice().type()));
-      CHECK_EQ(static_cast<int>(dtype_), static_cast<int>(gradient->Dtype()));
-      CHECK_EQ(Dims().size(), gradient->Dims().size());
-      for (int idx = 0; idx < Dims().size(); ++idx) {
-        CHECK_EQ(Dims()[idx], gradient->Dims()[idx]);
-      }
-    }
-
-    grad_fn_->BackwardPartial(gradient, output_idx_);
+  if (!grad_fn_ && !requires_grad_) return;
+  if (!gradient) {
+    CHECK(Dims().empty()) << "Implicit gradient requires a scalar";
+    gradient = std::make_shared<Tensor>(Dims(), dtype_, GetDevice());
+    gradient->Fill(1.0f);
   }
+  CHECK(GetDevice() == gradient->GetDevice()) << "Gradient device mismatch";
+  CHECK(dtype_ == gradient->Dtype()) << "Gradient dtype mismatch";
+  CHECK(Dims() == gradient->Dims()) << "Gradient shape mismatch";
+  auto root = grad_fn_;
+  if (!root) {
+    CHECK(is_leaf_) << "Cannot run backward through a released graph";
+    root =
+        std::const_pointer_cast<Tensor>(shared_from_this())->grad_accumulator();
+  }
+
+  root->BackwardPartial(std::move(gradient), grad_fn_ ? output_idx_ : 0);
 }
 
 std::shared_ptr<autograd::AccumulateGrad> Tensor::grad_accumulator() {
