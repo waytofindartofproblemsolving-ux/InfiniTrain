@@ -786,6 +786,13 @@ void Train(const nn::parallel::Rank &rank) {
     }
   }
 
+  // Only the last pipeline stage reads the loss back to the host. Drain
+  // pending pipeline transfers before another process loses its peer.
+  if (pp_world_size > 1 &&
+      global::GetWorldSize() > global::GetNthreadPerProc()) {
+    impl->SynchronizeDevice(device);
+  }
+
   // Save LoRA weights if enabled and path specified
   if (lora_enabled && !FLAGS_lora_save_path.empty()) {
     LOG(INFO) << "Saving LoRA weights to: " << FLAGS_lora_save_path;
