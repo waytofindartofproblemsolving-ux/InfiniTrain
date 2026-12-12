@@ -150,7 +150,10 @@ std::shared_ptr<Tensor> TransposeBackward(
 std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
                                     const std::shared_ptr<Tensor> &mask,
                                     float value) {
-  CHECK_EQ(input->NumElements() % mask->NumElements(), 0);
+  CHECK(input->Dtype() == DataType::kFLOAT32);
+  CHECK(
+      !input->NumElements() ||
+      (mask->NumElements() && input->NumElements() % mask->NumElements() == 0));
   CHECK_EQ(static_cast<int>(input->Dtype()), static_cast<int>(mask->Dtype()));
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
                                          input->GetDevice());
@@ -172,7 +175,10 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
 
 std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
                                      const std::shared_ptr<Tensor> &mask) {
-  CHECK_EQ(grad_output->NumElements() % mask->NumElements(), 0);
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32);
+  CHECK(!grad_output->NumElements() ||
+        (mask->NumElements() &&
+         grad_output->NumElements() % mask->NumElements() == 0));
   CHECK_EQ(static_cast<int>(grad_output->Dtype()),
            static_cast<int>(mask->Dtype()));
   auto grad_input = std::make_shared<Tensor>(
@@ -210,6 +216,7 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   output_dims[dim] = dim_size * repeat;
   auto output =
       std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
+  if (!output->NumElements()) return output;
 
   const size_t elem_size = kDataTypeToSize.at(input->Dtype());
   const auto *input_ptr = static_cast<const std::byte *>(input->DataPtr());
@@ -243,11 +250,13 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
                       std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
 
+  auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
+                                             grad_output->GetDevice());
+  if (!grad_input->NumElements()) return grad_input;
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32);
   int repeat = grad_output->Dims()[dim] / dim_size;
   CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
 
-  auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
-                                             grad_output->GetDevice());
   grad_input->Fill(0.0);
 
   const float *grad_out_ptr =

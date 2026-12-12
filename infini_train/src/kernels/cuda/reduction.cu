@@ -152,6 +152,7 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
 
   constexpr int BLOCK_SIZE = 256;
   int threads_per_block = BLOCK_SIZE;
+  if (!output->NumElements()) return output;
   int num_blocks = N * W;
 
   auto device = input->GetDevice();
@@ -196,6 +197,7 @@ std::shared_ptr<Tensor> ReduceOpBackward(
                               input_dims.end(), 1, std::multiplies<int64_t>());
 
   int threads_per_block = 256;
+  if (!grad_input->NumElements()) return grad_input;
   int num_blocks = (N * H * W + threads_per_block - 1) / threads_per_block;
 
   auto device = grad_output->GetDevice();

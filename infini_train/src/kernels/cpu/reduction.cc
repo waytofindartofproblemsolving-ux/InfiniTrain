@@ -19,6 +19,7 @@ std::shared_ptr<Tensor> ReduceOpForward(
     const std::shared_ptr<Tensor> &input, const int64_t dim,
     const bool keep_dim,
     const std::function<float(const float *, int64_t)> &reduce_fn) {
+  CHECK(input->Dtype() == DataType::kFLOAT32);
   const auto &input_dims = input->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);
@@ -34,18 +35,28 @@ std::shared_ptr<Tensor> ReduceOpForward(
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
   int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim,
+                      int64_t{1}, std::multiplies<int64_t>());
   int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
+  int64_t W =
+      std::accumulate(input_dims.begin() + actual_dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
 
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
   float *output_ptr = static_cast<float *>(output->DataPtr());
 
+  std::vector<float> column(W > 1 ? H : 0);
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t w = 0; w < W; ++w) {
+      if (!H) {
+        output_ptr[n * W + w] = reduce_fn(nullptr, 0);
+        continue;
+      }
       const float *segment = &input_ptr[(n * H) * W + w];
+      if (W > 1) {
+        for (int64_t h = 0; h < H; ++h) column[h] = segment[h * W];
+        segment = column.data();
+      }
       output_ptr[n * W + w] = reduce_fn(segment, H);
     }
   }
@@ -59,20 +70,24 @@ std::shared_ptr<Tensor> ReduceOpBackwardMask(
     const std::shared_ptr<Tensor> &reduced,
     const std::vector<int64_t> &input_dims, const int64_t dim,
     const bool keep_dim, const std::function<bool(float, float)> &mask_fn) {
+  CHECK(input->Dtype() == DataType::kFLOAT32 &&
+        reduced->Dtype() == DataType::kFLOAT32);
   std::vector<int64_t> grad_output_dims = grad_output->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   if (!keep_dim) {
     grad_output_dims.insert(grad_output_dims.begin() + actual_dim, 1);
   }
 
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
 
   int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim,
+                      int64_t{1}, std::multiplies<int64_t>());
   int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
+  int64_t W =
+      std::accumulate(input_dims.begin() + actual_dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
 
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
   const float *grad_output_ptr =
@@ -105,14 +120,16 @@ std::shared_ptr<Tensor> ReduceOpBackward(
   CHECK_GE(actual_dim, 0);
   CHECK_LT(actual_dim, input_dims.size());
 
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
 
   int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim,
+                      int64_t{1}, std::multiplies<int64_t>());
   int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
+  int64_t W =
+      std::accumulate(input_dims.begin() + actual_dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
 
   const float *grad_output_ptr =
       static_cast<const float *>(grad_output->DataPtr());

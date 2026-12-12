@@ -15,12 +15,14 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::kernels::cpu {
 namespace {
 
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
+  CHECK(input->Dtype() == DataType::kFLOAT32);
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
   for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
     static_cast<float *>(output->DataPtr())[idx] =
@@ -32,6 +34,8 @@ std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
 std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32 &&
+        (!a || a->Dtype() == DataType::kFLOAT32));
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
   for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
@@ -47,8 +51,8 @@ std::shared_ptr<Tensor> BinaryForward(
     std::function<float(float, float)> binary_fn) {
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
-  CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
+  CHECK(a->Dtype() == DataType::kFLOAT32 && b->Dtype() == DataType::kFLOAT32);
+  TensorLayout::CheckBroadcastTo(b->Dims(), a->Dims());
   auto out_dims = a->Dims();
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
   int64_t num_elements = output->NumElements();
@@ -86,7 +90,11 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     std::function<float(float, float)> fn_b) {
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
-  CHECK(a_dims.size() >= b_dims.size());
+  TensorLayout::CheckBroadcastTo(b_dims, a_dims);
+  CHECK(grad_output->Dims() == a_dims);
+  CHECK(!b || b->Dtype() == DataType::kFLOAT32);
+  CHECK(!a || a->Dtype() == DataType::kFLOAT32);
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32);
 
   const int64_t a_num_elements = std::accumulate(
       a_dims.begin(), a_dims.end(), 1LL, std::multiplies<int64_t>());

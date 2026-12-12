@@ -4,6 +4,9 @@
 #include <cstddef>
 #include <memory>
 
+#include "glog/logging.h"
+
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -11,6 +14,9 @@
 namespace infini_train::kernels::cpu {
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
+  CHECK(gradient->Dtype() == DataType::kFLOAT32 &&
+        tensor->Dtype() == DataType::kFLOAT32);
+  CHECK(gradient->Dims() == tensor->Dims());
   for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
     static_cast<float *>(tensor->DataPtr())[idx] +=
         rate * static_cast<const float *>(gradient->DataPtr())[idx];
@@ -22,6 +28,11 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                         const std::shared_ptr<Tensor> &m,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
+  CHECK(grad->Dtype() == DataType::kFLOAT32 &&
+        param->Dtype() == DataType::kFLOAT32 &&
+        m->Dtype() == DataType::kFLOAT32 && v->Dtype() == DataType::kFLOAT32);
+  CHECK(grad->Dims() == param->Dims() && grad->Dims() == m->Dims() &&
+        grad->Dims() == v->Dims());
   const float *grad_data = static_cast<const float *>(grad->DataPtr());
   float *m_data = static_cast<float *>(m->DataPtr());
   float *v_data = static_cast<float *>(v->DataPtr());

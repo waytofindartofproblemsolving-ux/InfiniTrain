@@ -19,6 +19,7 @@ struct TensorLayout {
   int64_t Dim(int64_t dim) const;
   bool IsContiguous() const;
   bool HasBroadcast() const;
+  static void CheckBroadcastTo(const Shape &source, const Shape &target);
   int64_t Span() const;
   int64_t OffsetAt(int64_t linear) const;
 

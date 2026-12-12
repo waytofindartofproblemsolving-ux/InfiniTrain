@@ -569,6 +569,7 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   output_dims[dim] = dim_size * repeat;
   auto output =
       std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
+  if (!output->NumElements()) return output;
 
   int64_t total_elements = outer * dim_size * repeat * inner;
   int threads_per_block = 256;
@@ -633,11 +634,11 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
                       std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
 
-  int64_t repeat = grad_output->Dims()[dim] / dim_size;
-  CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
-
   auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
                                              grad_output->GetDevice());
+  if (!grad_input->NumElements()) return grad_input;
+  int64_t repeat = grad_output->Dims()[dim] / dim_size;
+  CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
 
   int64_t total_elements = outer * dim_size * inner;
   int threads_per_block = 256;

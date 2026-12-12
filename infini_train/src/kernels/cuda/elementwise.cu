@@ -9,6 +9,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
@@ -237,6 +238,7 @@ void LaunchKernel(Kernel &&kernel, const std::shared_ptr<Tensor> &output,
   auto input_ptrs = extract_ptrs(inputs...);
 
   const size_t num_elements = output->NumElements();
+  if (!num_elements) return;
   dim3 block_dims = ChooseBlockDims(num_elements);
   dim3 grid_dims(CEIL_DIV(num_elements, block_dims.x));
   const size_t step = grid_dims.x * block_dims.x;
@@ -289,6 +291,7 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
       const size_t num_elements = output->NumElements();
       const T *a_ptr = static_cast<const T *>(input_a->DataPtr());
       const T *b_ptr = static_cast<const T *>(input_b->DataPtr());
+      if (!num_elements) return;
       dim3 block_dims = ChooseBlockDims(num_elements);
       dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
                               static_cast<size_t>(65535)));
@@ -804,6 +807,7 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
               output_a_ptr, output_b_ptr, fun_a, fun_b, num_elements,
               grad_output_ptr, input_a_ptr, input_b_ptr);
     } else {
+      if (!num_elements) return;
       dim3 block_dims = ChooseBlockDims(num_elements);
       dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
                               static_cast<size_t>(65535)));
@@ -978,12 +982,11 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
                         : std::make_shared<Tensor>(b->To(promoted_type));
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
-  CHECK(a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
-
+  TensorLayout::CheckBroadcastTo(b->Dims(), a->Dims());
   auto output =
       std::make_shared<Tensor>(a->Dims(), promoted_type, a->GetDevice());
 
+  if (!output->NumElements()) return output;
   switch (promoted_type) {
     DISPATCH_CASE(
         WRAP(LaunchForward<float>(binary_fn, output, a_promoted, b_promoted);),
@@ -1025,9 +1028,8 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   // grad_output
   DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
 
-  CHECK(a_num_elements >= b_num_elements &&
-        a_num_elements % b_num_elements == 0);
-
+  TensorLayout::CheckBroadcastTo(b_dims, a_dims);
+  CHECK(grad_output->Dims() == a_dims);
   auto promote_if_needed = [&](std::shared_ptr<Tensor> &t,
                                size_t expected_numel, DataType promoted_type) {
     if (t) {
@@ -1047,6 +1049,10 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type, device);
   auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type, device);
 
+  if (!a_num_elements) {
+    grad_b->Fill(0.0f);
+    return {grad_a, grad_b};
+  }
   // Only Fill(0) when broadcast is needed (atomicAdd requires zero-init).
   // The no-broadcast fast path writes every element directly.
   const bool needs_broadcast =

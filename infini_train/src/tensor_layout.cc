@@ -61,6 +61,15 @@ bool TensorLayout::IsContiguous() const {
   return true;
 }
 
+void TensorLayout::CheckBroadcastTo(const Shape &source, const Shape &target) {
+  CHECK_LE(source.size(), target.size()) << "Invalid broadcast rank";
+  const auto offset = target.size() - source.size();
+  for (size_t i = 0; i < source.size(); ++i) {
+    CHECK(source[i] == 1 || source[i] == target[offset + i])
+        << "Incompatible broadcast dimensions";
+  }
+}
+
 bool TensorLayout::HasBroadcast() const {
   if (!numel) return false;
   for (size_t i = 0; i < sizes.size(); ++i) {

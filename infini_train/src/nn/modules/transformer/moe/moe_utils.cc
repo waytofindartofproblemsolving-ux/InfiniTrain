@@ -59,8 +59,12 @@ std::vector<std::shared_ptr<Tensor>> TopkRoutingWithScoreFunction(
 
   auto routing_probs = std::make_shared<autograd::Scatter>(logits->Dims())
                            ->Apply({top_probs, top_indices})[0];
-  auto routing_map_values = std::make_shared<Tensor>(
-      top_indices->Equals(top_indices)->To(DataType::kBOOL));
+  // The routing values are all true, independent of the integer indices.
+  Tensor selected(top_indices->Dims(), DataType::kFLOAT32,
+                  top_indices->GetDevice());
+  selected.Fill(1.0f);
+  auto routing_map_values =
+      std::make_shared<Tensor>(selected.To(DataType::kBOOL));
   auto routing_map = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {logits->GetDevice().type(), "ScatterForward"}, routing_map_values,
       top_indices, logits->Dims());
