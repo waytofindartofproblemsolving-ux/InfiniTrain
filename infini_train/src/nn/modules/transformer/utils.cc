@@ -10,11 +10,68 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_feedback.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/tensor.h"
 
 namespace infini_train {
+namespace {
+
+// An optional fused implementation for fixed (non-trainable) frequencies.
+// Backends without both kernels keep the compositional implementation below.
+class Rotary final : public autograd::Function {
+ public:
+  explicit Rotary(bool interleaved)
+      : Function("Rotary"), interleaved_(interleaved) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override {
+    const auto device = inputs[0]->GetDevice().type();
+    auto output = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "RotaryForward"}, inputs[0], inputs[1], interleaved_);
+    // Keep the public BTHD shape. Attention consumes the underlying BHTD
+    // order directly after its transpose.
+    return {output->Transpose(1, 2)};
+  }
+
+  void SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
+                    const std::vector<std::shared_ptr<Tensor>> &) override {
+    ctx_.SaveForBackward({inputs[1]});
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override {
+    const auto device = grads[0]->GetDevice().type();
+    const auto freqs = ctx_.GetSavedTensors()[0];
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device, "RotaryBackward"}, grads[0], freqs, interleaved_),
+            nullptr};
+  }
+
+ private:
+  bool interleaved_;
+};
+
+bool SupportsRotary(const Tensor &input, const Tensor &freqs) {
+  const auto &shape = input.Dims();
+  const auto &freq_shape = freqs.Dims();
+  const auto device = input.GetDevice().type();
+  return shape.size() == 4 && shape[3] % 2 == 0 && freq_shape.size() == 3 &&
+         freq_shape[0] == shape[1] && freq_shape[1] == shape[3] / 2 &&
+         freq_shape[2] == 2 && input.GetDevice() == freqs.GetDevice() &&
+         (input.Dtype() == DataType::kFLOAT32 ||
+          input.Dtype() == DataType::kBFLOAT16) &&
+         freqs.Dtype() == DataType::kFLOAT32 && !freqs.requires_grad() &&
+         Dispatcher::Instance().HasKernel({device, "RotaryForward"}) &&
+         Dispatcher::Instance().HasKernel({device, "RotaryBackward"});
+}
+
+}  // namespace
+
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta, bool use_scaled,
                                            Device device) {
@@ -46,6 +103,15 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &xk,
                      const std::shared_ptr<Tensor> &freqs_cis,
                      bool rotary_interleaved) {
+  if (!ForceContiguous() && SupportsRotary(*xq, *freqs_cis) &&
+      SupportsRotary(*xk, *freqs_cis)) {
+    auto rotate = [&](const std::shared_ptr<Tensor> &x) {
+      return std::make_shared<Rotary>(rotary_interleaved)
+          ->Apply({x, freqs_cis})[0];
+    };
+    return {rotate(xq), rotate(xk)};
+  }
+
   const auto &x_shape = xq->Dims();  // (B, T, H, D)
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];

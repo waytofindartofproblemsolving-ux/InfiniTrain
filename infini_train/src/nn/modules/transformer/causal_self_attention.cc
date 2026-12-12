@@ -207,21 +207,13 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
-  const int64_t q_size_local = H_local * D;
-  const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
+  // Split by head so Q/K/V share the projection and its gradient can be
+  // assembled once. Rows still have the full packed projection stride.
+  auto heads = qkv->View({B, T, H_local + 2 * KV_local, D});
+  auto parts = heads->Split({H_local, KV_local, KV_local}, 2);
+  auto q = parts[0];
+  auto k = parts[1];
+  auto v = parts[2];
   if (config_.qk_layernorm) {
     // A head is a normalization row. Flattening across tokens would cross
     // the gaps left by the other heads in the projection.

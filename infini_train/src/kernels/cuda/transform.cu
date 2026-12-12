@@ -12,6 +12,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/strided_index.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -401,6 +402,7 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
 
   auto output =
       std::make_shared<Tensor>(input_shape, dtype, input->GetDevice());
+  if (!output->NumElements()) return output;
   auto device = output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -480,6 +482,7 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
 
   auto grad_input =
       std::make_shared<Tensor>(output_shape, dtype, grad_output->GetDevice());
+  if (!grad_input->NumElements()) return grad_input;
   auto device = grad_output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -534,7 +537,8 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
 template <typename T>
 __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
                                               int64_t outer, int64_t dim_size,
-                                              int64_t inner, int64_t repeat) {
+                                              int64_t inner, int64_t repeat,
+                                              StridedIndex index) {
   int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   int64_t total = outer * dim_size * repeat * inner;
   if (idx >= total) {
@@ -547,7 +551,7 @@ __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
   int64_t o = i / (dim_size * repeat);
   int64_t di = (i / repeat) % dim_size;
 
-  output[idx] = input[(o * dim_size + di) * inner + j];
+  output[idx] = input[StridedOffset((o * dim_size + di) * inner + j, index)];
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveForward(
@@ -587,8 +591,8 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
         RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
                                         cuda_stream>>>(
             static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
-            repeat);
+            static_cast<T *>(output->DataPtr()), outer, dim_size, inner, repeat,
+            MakeStridedIndex(*input));
       },
       "CUDA RepeatInterleaveForward");
 
@@ -599,7 +603,8 @@ template <typename T>
 __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
                                                T *grad_input, int64_t outer,
                                                int64_t dim_size, int64_t inner,
-                                               int64_t repeat) {
+                                               int64_t repeat,
+                                               StridedIndex index) {
   int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   int64_t total = outer * dim_size * inner;
   if (idx >= total) {
@@ -615,7 +620,7 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
   T sum = T(0);
   for (int64_t r = 0; r < repeat; ++r) {
     int64_t out_idx = ((o * dim_size * repeat + di * repeat + r) * inner) + j;
-    sum += grad_output[out_idx];
+    sum += grad_output[StridedOffset(out_idx, index)];
   }
   grad_input[idx] = sum;
 }
@@ -653,12 +658,11 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output->Dtype(),
       [=]<typename T>() {
-        grad_input->Fill(0.0);
         RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
                                          cuda_stream>>>(
             static_cast<const T *>(grad_output->DataPtr()),
             static_cast<T *>(grad_input->DataPtr()), outer, dim_size, inner,
-            repeat);
+            repeat, MakeStridedIndex(*grad_output));
       },
       "CUDA RepeatInterleaveBackward");
 
@@ -678,7 +682,11 @@ REGISTER_CUDA_TRANSFORM_KERNEL(TransposeForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TransposeBackward)
 REGISTER_CUDA_TRANSFORM_KERNEL(MaskForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(MaskBackward)
-REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveForward)
-REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveBackward)
+REGISTER_STRIDED_KERNEL(infini_train::Device::DeviceType::kCUDA,
+                        RepeatInterleaveForward,
+                        infini_train::kernels::cuda::RepeatInterleaveForward)
+REGISTER_STRIDED_KERNEL(infini_train::Device::DeviceType::kCUDA,
+                        RepeatInterleaveBackward,
+                        infini_train::kernels::cuda::RepeatInterleaveBackward)
 
 #undef REGISTER_CUDA_TRANSFORM_KERNEL
