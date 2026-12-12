@@ -1,9 +1,11 @@
 #include "infini_train/include/nn/parallel/ddp/param_and_grad_buffer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <numeric>
 
 #include "glog/logging.h"
@@ -676,6 +678,11 @@ void ParamAndGradBuffer::BuildBuckets(DataType param_dtype,
     // TODO(zbl): check whether there are params that need its own bucket
     // if (DoesParamRequiresNewBucket(param)) { ... }
 
+    CHECK_GE(param_start_index, param_end_index);
+    CHECK_LE(param->NumElements(),
+             std::numeric_limits<size_t>::max() - param_start_index);
+    CHECK(!param_index_map_.contains(param.get()))
+        << "Duplicate flat parameter";
     param_end_index = param_start_index + param->NumElements();
     param_index_map_[param.get()] = {param_start_index, param_end_index,
                                      bucket_id};
@@ -792,10 +799,12 @@ void ParamAndGradBuffer::BuildBuckets(DataType param_dtype,
 
     // Remap param/grad pointers
     if (param_buffer_) {
-      // FIXME(zbl): change tensor buffer
+      // The checked ranges above are disjoint. Publishing a different
+      // parameter from the same bucket must not invalidate this one.
       param->SetData(
           *param_buffer_,
           param_start_index * kDataTypeToSize.at(param_buffer_->Dtype()), true);
+      param->version_ = std::make_shared<std::atomic<uint64_t>>(0);
     }
 
     std::shared_ptr<Tensor> grad_view;

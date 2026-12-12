@@ -23,10 +23,15 @@
 #include <cuda_runtime_api.h>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/comm.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/parallel/process_group.h"
+#include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/nn/parallel/utils.h"
+#include "infini_train/include/nn/parallel/work.h"
+
+#include "tests/common/test_utils.h"
 #endif
 
 namespace infini_train::test {
@@ -194,6 +199,162 @@ AttentionReference DenseReference(const std::vector<float> &q,
     }
   }
   return ref;
+}
+
+TEST(StridedCommunicationTest, AsyncWritesFinishBeforeJoin) {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+    GTEST_SKIP() << "Requires two CUDA GPUs";
+  }
+  ASSERT_EQ(global::GetWorldSize(), 2);
+  const auto *group =
+      parallel::ProcessGroupFactory::Instance(Device::DeviceType::kCUDA)
+          ->GetDefaultProcessGroup();
+  std::vector<std::thread> workers;
+  for (int rank = 0; rank < 2; ++rank) {
+    workers.emplace_back([&, rank] {
+      global::thread_global_rank = rank;
+      const Device device(Device::DeviceType::kCUDA, rank);
+      core::DeviceGuard guard(device);
+      auto *runtime = core::GetDeviceGuardImpl(device.type());
+      auto *initial_stream = runtime->GetStream(device);
+      const float start = 10.0f * rank;
+      const float values[] = {start, start + 1, start + 2, start + 3};
+      auto input = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 2},
+                                            DataType::kFLOAT32, device);
+      auto storage = std::make_shared<Tensor>(std::vector<int64_t>{4, 4},
+                                              DataType::kFLOAT32, device);
+      storage->Fill(-1.0f);
+      auto view = storage->Narrow(1, 1, 2);
+      auto work = group->AllGather(view, input->Transpose(0, 1), true);
+      input.reset();
+      EXPECT_EQ(runtime->GetStream(device), initial_stream);
+      EXPECT_TRUE(work->WaitNonBlocking());
+      ExpectTensorFloatEqual(storage, {-1, 0, 2, -1, -1, 1, 3, -1, -1, 10, 12,
+                                       -1, -1, 11, 13, -1});
+
+      auto reduction =
+          group->AllReduce(view, parallel::comm::ReduceOpType::kSum, true);
+      EXPECT_TRUE(reduction->WaitBlocking());
+      ExpectTensorFloatEqual(storage, {-1, 0, 4, -1, -1, 2, 6, -1, -1, 20, 24,
+                                       -1, -1, 22, 26, -1});
+
+      auto scatter_storage = std::make_shared<Tensor>(
+          std::vector<int64_t>{2, 4}, DataType::kFLOAT32, device);
+      scatter_storage->Fill(-1.0f);
+      auto even = scatter_storage->Slice(1, 0, 4, 2);
+      auto scatter = group->ReduceScatter(
+          even, view, parallel::comm::ReduceOpType::kSum, true);
+      EXPECT_TRUE(scatter->WaitBlocking());
+      const float local = 40.0f * rank;
+      ExpectTensorFloatEqual(scatter_storage, {local, -1, local + 8, -1,
+                                               local + 4, -1, local + 12, -1});
+      group->Broadcast({even}, 0, false);
+      ExpectTensorFloatEqual(scatter_storage, {0, -1, 8, -1, 4, -1, 12, -1});
+
+      // Drop the handle immediately. The consumer still needs to observe
+      // the transfer and the strided copy back, including untouched holes.
+      auto dst = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                          DataType::kFLOAT32, device);
+      dst->Fill(-1.0f);
+      group->BatchSendRecv(
+          {{parallel::P2POpType::kSend, view->Narrow(0, 2 * rank, 2), 1 - rank},
+           {parallel::P2POpType::kRecv, dst->Slice(1, 0, 4, 2), 1 - rank}},
+          true);
+      const float peer = 20.0f * (1 - rank);
+      ExpectTensorFloatEqual(
+          dst, {peer, -1, peer + 4, -1, peer + 2, -1, peer + 6, -1});
+      EXPECT_EQ(runtime->GetStream(device), initial_stream);
+    });
+  }
+  for (auto &worker : workers) {
+    worker.join();
+  }
+}
+
+TEST(StridedCommunicationTest, CrossDeviceCopiesAndMissingShardGradient) {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) GTEST_SKIP();
+  global::thread_global_rank = 0;
+  const Device first(Device::DeviceType::kCUDA, 0),
+      second(Device::DeviceType::kCUDA, 1);
+  core::DeviceGuard guard(first);
+  const float data[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 4},
+                                    DataType::kFLOAT32, first);
+  auto other = std::make_shared<Tensor>(x->Dims(), x->Dtype(), second);
+  other->Fill(-1.0f);
+  other->Slice(1, 1, 4, 2)->CopyFrom(x->Slice(1, 0, 4, 2)->Transpose(0, 1));
+  ExpectTensorFloatEqual(other, {-1, 0, -1, 4, -1, 2, -1, 6});
+  auto *pg = parallel::ProcessGroupFactory::Instance(first.type())
+                 ->GetDefaultProcessGroup();
+  std::vector<Device> devices{first, second};
+  auto parts = std::make_shared<autograd::comm::Scatter>(devices, 1, pg)
+                   ->Apply({x->RequiresGrad()});
+  ExpectTensorFloatEqual(parts[1], {2, 3, 6, 7});
+  auto dy = std::make_shared<Tensor>(parts[1]->Dims(), x->Dtype(), second);
+  dy->Fill(1.0f);
+  parts[1]->Backward(dy);
+  ExpectTensorFloatEqual(x->grad(), {0, 0, 1, 1, 0, 0, 1, 1});
+}
+
+TEST(StridedCommunicationTest, TensorParallelReductionPreservesAliases) {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2 ||
+      global::GetTensorParallelSize() != 2) {
+    GTEST_SKIP() << "Requires two CUDA GPUs and TP=2";
+  }
+  ASSERT_EQ(global::GetWorldSize(), 2);
+  auto *factory =
+      parallel::ProcessGroupFactory::Instance(Device::DeviceType::kCUDA);
+  factory->GetOrCreate(parallel::GetTensorParallelProcessGroupName(0),
+                       parallel::GetTensorParallelGroupRanks(0));
+  std::vector<std::thread> workers;
+  for (int rank = 0; rank < 2; ++rank) {
+    workers.emplace_back([rank] {
+      global::thread_global_rank = rank;
+      const Device device(Device::DeviceType::kCUDA, rank);
+      core::DeviceGuard guard(device);
+      const float start = 10.0f * rank;
+      const float values[] = {start, start + 1, start + 2, start + 3};
+      auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 2},
+                                           DataType::kFLOAT32, device);
+      base->RequiresGrad();
+      const auto version = base->Version();
+      auto branch = base->Neg();
+      auto kept = branch;
+      auto result = parallel::ReduceFromTPRegionFunc(branch)[0];
+      EXPECT_FALSE(result->SharesStorageWith(*kept));
+      ExpectTensorFloatEqual(kept,
+                             {-start, -start - 1, -start - 2, -start - 3});
+      ExpectTensorFloatEqual(result, {-10, -12, -14, -16});
+      auto row = base->Narrow(0, 1, 1);
+      auto reduced = parallel::ReduceFromTPRegionFunc(row)[0];
+      EXPECT_FALSE(reduced->SharesStorageWith(*base));
+      ExpectTensorFloatEqual(reduced, {14, 16});
+      auto transposed =
+          parallel::ReduceFromTPRegionFunc(base->Transpose(0, 1))[0];
+      ExpectTensorFloatEqual(transposed, {10, 14, 12, 16});
+
+      auto ones = std::make_shared<Tensor>(base->Dims(), base->Dtype(), device);
+      ones->Fill(1.0f);
+      reduced->Backward(ones->Narrow(0, 0, 1));
+      transposed->Backward(ones);
+      ExpectTensorFloatEqual(base->grad(), {1, 1, 2, 2});
+
+      // The reduction in CopyToTPRegion backward must accept a read-only
+      // expanded gradient and preserve the caller's backing storage.
+      auto input = ones->RequiresGrad();
+      auto expanded = row->Detach()->Expand({2, 2});
+      parallel::CopyToTPRegionFunc(input)[0]->Backward(expanded);
+      ExpectTensorFloatEqual(input->grad(), {14, 16, 14, 16});
+      EXPECT_EQ(base->Version(), version);
+      ExpectTensorFloatEqual(base, {start, start + 1, start + 2, start + 3});
+    });
+  }
+  for (auto &worker : workers) {
+    worker.join();
+  }
 }
 
 void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,

@@ -1,5 +1,6 @@
 #include "infini_train/include/autograd/comm.h"
 
+#include <algorithm>
 #include <memory>
 #include <ostream>
 #include <vector>
@@ -149,24 +150,24 @@ Gather::Gather(Device target_device, int64_t dim,
 
 std::vector<std::shared_ptr<Tensor>> Gather::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  for (const auto &tensor : input_tensors) {
-    CHECK_NE(static_cast<int>(tensor->GetDevice().type()),
-             static_cast<int>(Device::DeviceType::kCPU))
-        << "Gather function not implemented for CPU tensors";
+  CHECK(!input_tensors.empty());
+  const auto &needs = ctx_.needs_input_grad();
+  const bool differentiable =
+      std::any_of(needs.begin(), needs.end(), [](bool x) { return x; });
+  unsqueezed_scalar_ = dim_ == 0 && input_tensors.front()->Dims().empty();
+  auto shards = input_tensors;
+  for (auto &shard : shards) {
+    CHECK(!shard->GetDevice().IsCPU()) << "Gather requires accelerator tensors";
+    if (differentiable) {
+      CHECK(shard->Dims() == input_tensors.front()->Dims())
+          << "Differentiable Gather requires equal-sized shards";
+    }
+    if (unsqueezed_scalar_) {
+      CHECK(shard->Dims().empty());
+      shard = shard->Unsqueeze(0);
+    }
   }
-  if (dim_ == 0 && input_tensors[0]->Dims().size() == 0) {
-    // FIXME(dcj): Here it is assumed that all tensors involved in the gather
-    // operation have the same shape.
-    unsqueezed_scalar_ = true;
-    LOG(WARNING) << "Was asked to gather along dimension 0, but all "
-                    "input tensors were scalars; will instead unsqueeze "
-                    "and return a vector.";
-    // TODO(dcj): do unsqueeze here
-  } else {
-    unsqueezed_scalar_ = false;
-  }
-
-  return {pg_->Gather(input_tensors, target_device_, dim_)};
+  return {pg_->Gather(shards, target_device_, dim_)};
 }
 
 void Gather::SetupContext(
@@ -179,9 +180,12 @@ void Gather::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Gather::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  // TODO(dcj): do squeeze here if unsqueezed_scalar_ is true
-  return std::make_shared<Scatter>(std::vector<Device>{input_gpus_}, dim_)
-      ->Apply(grad_outputs);
+  auto grads =
+      std::make_shared<Scatter>(input_gpus_, dim_, pg_)->Apply(grad_outputs);
+  if (unsqueezed_scalar_) {
+    for (auto &grad : grads) grad = grad->Squeeze(0);
+  }
+  return grads;
 }
 
 Broadcast::Broadcast(const std::vector<Device> &target_gpus,

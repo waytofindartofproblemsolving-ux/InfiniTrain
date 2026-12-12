@@ -46,6 +46,12 @@ TEST_P(OptimizerBucketPaddingTest,
     EXPECT_EQ(end, 96);
     test::ExpectTensorFloatEqual(first, 1.0f);
     test::ExpectTensorFloatEqual(second, 2.0f);
+    EXPECT_TRUE(first->SharesStorageWith(*second));
+    const auto previous = first->Version();
+    second->Detach()->Fill(5.0f);
+    EXPECT_EQ(first->Version(), previous);
+    first->Detach()->Fill(6.0f);
+    EXPECT_GT(first->Version(), previous);
   }
 }
 

@@ -12,12 +12,14 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/sparse.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_feedback.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/parallel/global.h"
@@ -68,8 +70,7 @@ std::shared_ptr<Tensor> SplitAlongLastDim(
   int world_size = global::GetTensorParallelSize();
   CHECK_GT(world_size, 0) << "Tensor Parallel group not initialized";
   if (world_size == 1) {
-    // Bypass the function if we are using only 1 GPU.
-    return tensor;
+    return tensor->Detach();
   }
 
   auto device = tensor->GetDevice();
@@ -85,12 +86,12 @@ std::shared_ptr<Tensor> SplitAlongLastDim(
   return shards[rank]->Contiguous();
 }
 
-std::shared_ptr<Tensor> Reduce(const std::shared_ptr<Tensor> &tensor) {
+std::shared_ptr<Tensor> Reduce(const std::shared_ptr<Tensor> &tensor,
+                               bool reuse_input) {
   int world_size = global::GetTensorParallelSize();
   CHECK_GT(world_size, 0) << "Tensor Parallel group not initialized";
   if (world_size == 1) {
-    // Bypass the function if we are using only 1 GPU.
-    return tensor;
+    return tensor->Detach();
   }
 
   auto device = tensor->GetDevice();
@@ -98,7 +99,17 @@ std::shared_ptr<Tensor> Reduce(const std::shared_ptr<Tensor> &tensor) {
       ProcessGroupFactory::Instance(device.type())
           ->Get(GetTensorParallelProcessGroupName(device.Rank().GlobalRank()));
 
-  auto output = std::make_shared<Tensor>(*tensor);
+  // AllReduce writes in place. Reuse a dense intermediate only if there
+  // are no aliases of its storage. An expanded input is valid for reading.
+  std::shared_ptr<Tensor> output;
+  if (!tensor->IsContiguous()) {
+    output = MaterializeInput(tensor, "TPReduce", 0, "CCL reduction buffer");
+  } else if (reuse_input && autograd::CanReuseGradient(tensor)) {
+    output = tensor->Detach();
+  } else {
+    output = std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(), device);
+    output->CopyFrom(tensor);
+  }
 
   tp_group->AllReduce(output, comm::ReduceOpType::kSum, false);
   return output;
@@ -109,8 +120,7 @@ std::shared_ptr<Tensor> ReduceScatterAlongFirstDim(
   int world_size = global::GetTensorParallelSize();
   CHECK_GT(world_size, 0) << "Tensor Parallel group not initialized";
   if (world_size == 1) {
-    // Bypass the function if we are using only 1 GPU.
-    return tensor;
+    return tensor->Detach();
   }
 
   auto device = tensor->GetDevice();
@@ -132,12 +142,12 @@ class CopyToTPRegion : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
     // Each rank should get the same `input`
     // No need to perform Broadcast-like copy
-    return {std::make_shared<Tensor>(*input_tensors[0])};
+    return {input_tensors[0]->Detach()};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
-    return {Reduce(grad_outputs[0])};
+    return {Reduce(grad_outputs[0], /*reuse_input=*/true)};
   };
 };
 
@@ -188,12 +198,12 @@ class ReduceFromTPRegion : public autograd::Function {
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
     // Perform AllReduceSum to get full output
-    return {Reduce(input_tensors[0])};
+    return {Reduce(input_tensors[0], /*reuse_input=*/false)};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
-    return {std::make_shared<Tensor>(*grad_outputs[0])};
+    return {grad_outputs[0]->Detach()};
   };
 };
 
@@ -332,24 +342,28 @@ std::shared_ptr<Tensor> AllGatherWhileGemm(const std::shared_ptr<Tensor> &local,
 template <typename Gemm>
 std::shared_ptr<Tensor> GemmWhileReduceScatter(
     const std::shared_ptr<Tensor> &input, const ProcessGroup *group,
-    std::vector<std::shared_ptr<Tensor>> &partials, std::shared_ptr<Work> &work,
-    Gemm gemm) {
+    std::vector<std::shared_ptr<Work>> &works, Gemm gemm) {
   const int size = global::GetTensorParallelSize();
   const int rank = group->GetGroupRank(input->GetDevice().Rank().GlobalRank());
+  std::shared_ptr<Tensor> result;
   for (int shard = 0; shard < size; ++shard) {
     auto partial = gemm(SequenceChunk(input, shard, size));
-    // Work does not own tensor storage. Retain every partial until the caller
-    // has queued the final communication wait on the compute stream.
-    partials.push_back(partial);
-    // Reduce waits for this GEMM's output on the communication stream. Do not
-    // wait here: the next shard's GEMM can overlap the current reduction.
-    work =
-        group->Reduce(partial, partial, shard, comm::ReduceOpType::kSum, true);
+    // Each handle retains its shard. Defer all waits until independent GEMMs
+    // have been submitted to preserve compute/communication overlap.
+    works.push_back(
+        group->Reduce(partial, partial, shard, comm::ReduceOpType::kSum, true));
+    if (shard == rank) {
+      result = partial;
+    }
   }
-  // Reductions share one ordered stream, so waiting for the last Work covers
-  // all shards. The caller joins it before consuming the result, optionally
-  // after independent wgrad computation to also overlap the communication tail.
-  return partials[rank];
+  return result;
+}
+
+void WaitForReductions(std::vector<std::shared_ptr<Work>> &works) {
+  for (const auto &work : works) {
+    work->WaitNonBlocking();
+  }
+  works.clear();
 }
 
 // One SP Linear Function owns the collectives for both Column/Row projections.
@@ -396,11 +410,10 @@ class LinearWithGradAccumulationAndAsyncCommunication
         output = gemm(gathered);
       }
     } else if (config.tp_comm_overlap && config.tp_comm_overlap_rs) {
-      std::vector<std::shared_ptr<Tensor>> partials;
-      std::shared_ptr<Work> work;
-      output = GemmWhileReduceScatter(input_sequence_major, tp_group_, partials,
-                                      work, gemm);
-      work->WaitNonBlocking();
+      std::vector<std::shared_ptr<Work>> works;
+      output =
+          GemmWhileReduceScatter(input_sequence_major, tp_group_, works, gemm);
+      WaitForReductions(works);
     } else {
       output = ReduceScatterAlongFirstDim(gemm(input_sequence_major));
     }
@@ -465,8 +478,6 @@ class LinearWithGradAccumulationAndAsyncCommunication
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     const auto local_input_sequence_major =
         need_weight ? saved_input->Transpose(0, 1) : nullptr;
-    // Keep the send buffer alive until the asynchronous AllGather is joined
-    // onto the compute stream; Work does not retain tensor storage.
     auto input_sequence_major = local_input_sequence_major;
     std::shared_ptr<Work> input_gather_work;
     if (need_weight && column_parallel_) {
@@ -478,28 +489,28 @@ class LinearWithGradAccumulationAndAsyncCommunication
     }
 
     std::shared_ptr<Tensor> grad_input_full;
-    std::shared_ptr<Work> reduce_scatter_work;
-    std::vector<std::shared_ptr<Tensor>> partials;
+    std::vector<std::shared_ptr<Work>> reductions;
     if (need_input && column_parallel_) {
       const bool bulk_rs = config.tp_comm_overlap &&
                            config.tp_comm_bulk_wgrad &&
                            (need_weight || need_bias);
       if (config.tp_comm_overlap && config.tp_comm_overlap_rs_dgrad &&
           !disable_pipeline_) {
-        grad_input =
-            GemmWhileReduceScatter(grad_output_sequence_major, tp_group_,
-                                   partials, reduce_scatter_work, dgrad);
+        grad_input = GemmWhileReduceScatter(grad_output_sequence_major,
+                                            tp_group_, reductions, dgrad);
         if (!bulk_rs) {
-          reduce_scatter_work->WaitNonBlocking();
-          reduce_scatter_work.reset();
+          WaitForReductions(reductions);
         }
       } else {
         grad_input_full = dgrad(grad_output_sequence_major);
         grad_input = std::make_shared<Tensor>(input_sequence_major_dims_,
                                               grad_input_full->Dtype(),
                                               grad_input_full->GetDevice());
-        reduce_scatter_work = tp_group_->ReduceScatter(
-            grad_input, grad_input_full, comm::ReduceOpType::kSum, bulk_rs);
+        if (auto work =
+                tp_group_->ReduceScatter(grad_input, grad_input_full,
+                                         comm::ReduceOpType::kSum, bulk_rs)) {
+          reductions.push_back(work);
+        }
       }
     }
 
@@ -515,9 +526,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
     auto grad_bias = need_bias ? autograd::linear::BackwardBias(
                                      grad_output_sequence_major, out_features_)
                                : nullptr;
-    if (reduce_scatter_work) {
-      reduce_scatter_work->WaitNonBlocking();
-    }
+    WaitForReductions(reductions);
     if (grad_input) {
       // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
       grad_input = grad_input->Transpose(0, 1);
