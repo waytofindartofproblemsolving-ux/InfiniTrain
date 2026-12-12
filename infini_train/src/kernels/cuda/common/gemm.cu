@@ -1,5 +1,11 @@
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <utility>
+
 #include <cublas_v2.h>
 
 #include "glog/logging.h"
@@ -8,6 +14,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
@@ -40,7 +47,125 @@ cudaDataType_t ToCudaDataType(DataType dt) {
   }
 }
 
+int BlasInt(int64_t value) {
+  CHECK_LE(value, std::numeric_limits<int>::max());
+  return static_cast<int>(value);
+}
+
 }  // namespace
+
+GemmMatrix PrepareMatrix(const std::shared_ptr<Tensor> &input, GemmMode mode,
+                         const char *op, int index) {
+  const auto &dims = input->Dims();
+  const auto &strides = input->Strides();
+  const int rank = dims.size();
+  CHECK_GE(rank, 2);
+
+  // Linear flattens all leading axes to rows. BMM instead needs a single
+  // affine batch stride across all axes preceding its two matrix axes.
+  const bool batched = mode == GemmMode::kBatched;
+  int64_t count = 1;
+  int64_t step = 0;
+  bool affine = true;
+  for (int i = rank - (batched ? 3 : 2); i >= 0; --i) {
+    if (dims[i] == 1 || count == 0) {
+      continue;
+    }
+    if (count == 1) {
+      step = strides[i];
+    } else if (step != strides[i] / count || strides[i] % count != 0) {
+      affine = false;
+    }
+    count *= dims[i];
+  }
+
+  const int rows = BlasInt(batched ? dims[rank - 2] : count);
+  const int cols = BlasInt(dims.back());
+  const int batches = batched ? BlasInt(count) : 1;
+  const int64_t row_step = batched ? strides[rank - 2] : step;
+  const int64_t col_step = strides.back();
+  const int64_t batch_stride = batched && batches > 1 ? step : 0;
+
+  // Singleton dimensions impose no constraint on their physical stride.
+  const bool row_major =
+      (cols == 1 || col_step == 1) && (rows == 1 || row_step >= cols);
+  const bool col_major =
+      (rows == 1 || row_step == 1) && (cols == 1 || col_step >= rows);
+  const bool transposed = !row_major && col_major;
+  const int64_t ld = transposed ? (cols == 1 ? rows : col_step)
+                                : (rows == 1 ? cols : row_step);
+  if (affine && (row_major || col_major) &&
+      ld <= std::numeric_limits<int>::max()) {
+    return {input,      rows,    cols,        static_cast<int>(ld),
+            transposed, batches, batch_stride};
+  }
+
+  auto packed = MaterializeInput(input, op, index,
+                                 affine ? "unsupported GEMM matrix strides"
+                                        : "non-affine GEMM outer axes");
+  return {packed,
+          rows,
+          cols,
+          cols,
+          false,
+          batches,
+          batches > 1 ? static_cast<int64_t>(rows) * cols : 0};
+}
+
+GemmMatrix Transposed(GemmMatrix matrix) {
+  std::swap(matrix.rows, matrix.cols);
+  matrix.transposed = !matrix.transposed;
+  return matrix;
+}
+
+void Multiply(const GemmMatrix &lhs, const GemmMatrix &rhs,
+              const std::shared_ptr<Tensor> &output, bool add_bias) {
+  CHECK_EQ(lhs.cols, rhs.rows);
+  CHECK_EQ(lhs.batches, rhs.batches);
+  CHECK(lhs.tensor->Dtype() == rhs.tensor->Dtype());
+  CHECK_EQ(output->NumElements(),
+           static_cast<int64_t>(lhs.batches) * lhs.rows * rhs.cols);
+  if (output->NumElements() == 0) {
+    return;
+  }
+  if (lhs.cols == 0) {
+    if (!add_bias) {
+      output->Fill(0.0f);
+    }
+    return;
+  }
+
+  // cuBLAS uses column-major matrices, so compute C^T = B^T A^T.
+  auto flag = [](bool transposed) {
+    return transposed ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose;
+  };
+  const auto device = output->GetDevice();
+  const float beta = add_bias ? 1.0f : 0.0f;
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a = flag(rhs.transposed),
+          .trans_b = flag(lhs.transposed),
+          .m = rhs.cols,
+          .n = lhs.rows,
+          .k = lhs.cols,
+          .A = rhs.tensor->DataPtr(),
+          .lda = rhs.ld,
+          .B = lhs.tensor->DataPtr(),
+          .ldb = lhs.ld,
+          .C = output->DataPtr(),
+          .ldc = rhs.cols,
+          .alpha = 1.0f,
+          .beta = beta,
+          .batch_count = lhs.batches,
+          .stride_a = rhs.batch_stride,
+          .stride_b = lhs.batch_stride,
+          .stride_c =
+              lhs.batches > 1 ? static_cast<int64_t>(lhs.rows) * rhs.cols : 0,
+          .input_dtype = lhs.tensor->Dtype(),
+          .output_dtype = output->Dtype(),
+      });
+}
 
 void Gemm(Device device, GemmParams p) {
   const cublasHandle_t blas_handle =

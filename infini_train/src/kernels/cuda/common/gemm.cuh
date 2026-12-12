@@ -1,8 +1,35 @@
 #pragma once
 
+#include <cstdint>
+#include <memory>
+
+#include "infini_train/include/tensor.h"
+
 #include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::kernels::cuda {
+
+// A logical row-major matrix, optionally backed by transposed storage.
+// Keep the tensor alive when a layout requires a contiguous temporary.
+struct GemmMatrix {
+  std::shared_ptr<Tensor> tensor;
+  int rows;
+  int cols;
+  int ld;
+  bool transposed;
+  int batches;
+  int64_t batch_stride;
+};
+
+enum class GemmMode { kFlattenRows, kBatched };
+
+GemmMatrix PrepareMatrix(const std::shared_ptr<Tensor> &input, GemmMode mode,
+                         const char *op, int index);
+
+GemmMatrix Transposed(GemmMatrix matrix);
+
+void Multiply(const GemmMatrix &lhs, const GemmMatrix &rhs,
+              const std::shared_ptr<Tensor> &output, bool add_bias = false);
 
 /**
  * Execute the GEMM described by `p` via the CUDA backend.
