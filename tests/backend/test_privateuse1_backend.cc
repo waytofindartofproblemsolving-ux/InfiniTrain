@@ -17,6 +17,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_feedback.h"
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
 
@@ -221,6 +222,19 @@ TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   auto view = tensor->View({3, 2});
   EXPECT_EQ(view->Dims(), (std::vector<int64_t>{3, 2}));
   EXPECT_EQ(view->DataPtr(), tensor->DataPtr());
+
+  auto &dispatcher = Dispatcher::Instance();
+  const Dispatcher::KeyT key{device.type(), "Overwrite"};
+  dispatcher.Register(key, FakeFill,
+                      KernelLayout(false, {TensorAccess::kWrite}));
+  const auto version = tensor->Version();
+  dispatcher.Call<void>(key, tensor, Scalar(3.0F));
+  EXPECT_EQ(tensor->Version(), version + 1);
+  EXPECT_EQ(
+      KernelLayout::ForRegistration("AdamAccumulateGrad", false).Access(2),
+      TensorAccess::kReadWrite);
+  EXPECT_EQ(KernelLayout::ForRegistration("Cast", false).Access(0),
+            TensorAccess::kRead);
 }
 
 }  // namespace
